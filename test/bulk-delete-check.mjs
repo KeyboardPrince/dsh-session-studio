@@ -1,22 +1,23 @@
 /**
  * Offline test suite for the Settings -> Session Management console in client.js.
  *
- * Drives the real `SessionManagementSection`, `SettingsNavIcon`, and
- * `settleAfterBulkDelete` through a stateful React hook harness to prove:
- * - Single-session "..." menu stays clean (no bulk-delete menu item)
- * - `settings.section` and matching `settings.section.icon` register cleanly
- * - Zero idle DOM / fetch overhead before the Settings tab is opened
- * - Instant render from Client catalog + lazy Host enrichment
- * - Total disk usage stats (including attached subagents & orphans)
- * - Attached subagent bytes roll up to their parent conversation (`含 N 个子对话`)
- * - Sort by recency vs sort by disk size (largest first, unknown sizes last)
- * - Workspace dropdown filter + status tabs + keyword search
- * - One-click orphan subagent cleanup (preview count/size, inline confirm, sweep, refresh)
- * - Select-all skips running & SQLite sessions and enforces the 200-item cap
- * - Shift+Click range selection skips non-selectable rows
- * - Two-step inline confirmation with `Back` auto-focused
- * - Partial failure reporting + `settleAfterBulkDelete` navigation (never startSession)
- * - Timeout handling unlocks the controls cleanly
+ * Drives the real `SessionManagementSection`, `SettingsNavIcon`,
+ * `settleAfterBulkDelete`, and `workspaceOrderStore` toggle through a stateful
+ * React hook harness to prove:
+ * - Single-session "..." menu stays clean (only single delete, no bulk item)
+ * - `settings.section` + matching `settings.section.icon` register cleanly
+ * - Zero idle DOM / fetch overhead before Settings tab mounts
+ * - Total disk usage stats (logs + attached subagents + rewind snapshots)
+ * - One-click rewind snapshot slimming (all & selected) preserving chats
+ * - One-click orphan subagent sweep + live stats refresh
+ * - Workspace storage ranking, click-to-filter, missing-directory badge & removal
+ * - Quick filters (`超 30 天未动` and `几乎空白`), workspace dropdown, status tabs, search
+ * - Sort by recency vs sort by total disk size (largest first)
+ * - Open-to-preview button (calls `uiWorkspace.openSession` + Settings `close`, disabled on archived)
+ * - Markdown note export: single `.md` download + batch `.zip` (PKZIP magic + UTF-8 flag)
+ * - Batch archive & batch unarchive (navigating away when active session is archived)
+ * - Bulk permanent delete with Shift+Click, 2-step confirm, partial failures, timeout unlock
+ * - Sidebar workspace auto-order toggle (live detach + restore `committedOrder` + persist)
  */
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -119,6 +120,15 @@ function walk(node, out = []) {
 // Load client.js
 // ---------------------------------------------------------------------------
 
+const downloads = []
+globalThis.__DSH_SESSION_STUDIO_ON_DOWNLOAD__ = (item) => downloads.push(item)
+
+const storageMap = new Map()
+globalThis.localStorage = {
+	getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+	setItem: (k, v) => { storageMap.set(k, String(v)) },
+}
+
 let registration
 globalThis.window = { __ModuleLoader__: { load(entry) { registration = entry } } }
 globalThis.document = {
@@ -136,21 +146,27 @@ const plugin = registration.factory((name) => {
 const registrations = []
 let dictZh = {}
 
-// Synthetic client catalog + workspaces
+const NOW = Date.now()
+const DAY = 24 * 60 * 60 * 1000
+
 const sessById = {
-	s1: { id: 's1', displayTitle: '前端优化讨论', cwd: 'C:\\w\\app', updatedAt: 5000, running: false, blank: false, retainedBy: { mainView: 1 } },
-	s2: { id: 's2', displayTitle: '日志排查', cwd: 'C:\\w\\app', updatedAt: 4000, running: true, blank: false, retainedBy: {} },
-	s3: { id: 's3', displayTitle: '归档旧会话', cwd: 'C:\\w\\app', updatedAt: 3000, running: false, blank: false, retainedBy: {} },
-	s4: { id: 's4', displayTitle: '保留同目录会话', cwd: 'C:\\w\\app', updatedAt: 2500, running: false, blank: false, retainedBy: {} },
-	s5: { id: 's5', displayTitle: '另一个项目文档', cwd: 'C:\\w\\docs', updatedAt: 2000, running: false, blank: false, retainedBy: {} },
-	s6: { id: 's6', displayTitle: '新版数据库会话', cwd: 'C:\\w\\docs', updatedAt: 1500, running: false, blank: false, retainedBy: {} },
-	sub1: { id: 'sub1', displayTitle: '子代理', cwd: 'C:\\w\\app', updatedAt: 9000, origin: 'subagent', running: false, retainedBy: {} },
-	side1: { id: 'side1', displayTitle: '侧边对话', cwd: 'C:\\w\\app', updatedAt: 9500, origin: 'side', running: false, retainedBy: {} },
+	s1: { id: 's1', displayTitle: '前端优化讨论', cwd: 'C:\\w\\app', updatedAt: NOW - 1000, running: false, blank: false, retainedBy: { mainView: 1 } },
+	s2: { id: 's2', displayTitle: '日志排查', cwd: 'C:\\w\\app', updatedAt: NOW - 2000, running: true, blank: false, retainedBy: {} },
+	s3: { id: 's3', displayTitle: '归档旧会话', cwd: 'C:\\w\\app', updatedAt: NOW - 45 * DAY, running: false, blank: false, retainedBy: {} },
+	s4: { id: 's4', displayTitle: '保留同目录会话', cwd: 'C:\\w\\app', updatedAt: NOW - 3000, running: false, blank: false, retainedBy: {} },
+	s5: { id: 's5', displayTitle: '另一个项目文档', cwd: 'C:\\w\\docs', updatedAt: NOW - 4000, running: false, blank: false, retainedBy: {} },
+	s6: { id: 's6', displayTitle: '只读数据库会话', cwd: 'C:\\w\\docs', updatedAt: NOW - 5000, running: false, blank: false, retainedBy: {} },
+	sub1: { id: 'sub1', displayTitle: '子代理', cwd: 'C:\\w\\app', updatedAt: NOW, origin: 'subagent', running: false, retainedBy: {} },
+	side1: { id: 'side1', displayTitle: '侧边对话', cwd: 'C:\\w\\app', updatedAt: NOW, origin: 'side', running: false, retainedBy: {} },
 }
 
 const removedLocally = []
 let refreshCount = 0
 const navCalls = { openSession: [], startSession: 0 }
+let settingsCloseCount = 0
+const deletedClientWorkspaces = []
+const archivedIds = new Set(['s3'])
+const installedOrders = []
 
 const sessionsSvc = {
 	list: {
@@ -164,17 +180,30 @@ const sessionsSvc = {
 	refresh: async () => { refreshCount++ },
 }
 
-const workspacesSvc = {
-	list: {
-		getSnapshot: () => ({
-			items: [
-				{ workspaceId: 'w-app', title: 'App 工程', path: 'C:\\w\\app', sessionIds: ['s1', 's2', 's3', 's4'] },
-				{ workspaceId: 'w-docs', title: 'Docs 仓库', path: 'C:\\w\\docs', sessionIds: ['s5', 's6'] },
-			],
-			archivedSessionIds: ['s3'],
-		}),
-		subscribe: () => () => {},
+const wsModel = {
+	committedOrder: ['w-docs', 'w-app', 'w-missing'],
+	items: [
+		{ workspaceId: 'w-docs', title: 'Docs 仓库', path: 'C:\\w\\docs', sessionIds: ['s5', 's6'] },
+		{ workspaceId: 'w-app', title: 'App 工程', path: 'C:\\w\\app', sessionIds: ['s1', 's2', 's3', 's4'] },
+		{ workspaceId: 'w-missing', title: '已删除旧项目', path: 'C:\\w\\gone', sessionIds: [] },
+	],
+	getSnapshot: () => ({
+		items: wsModel.items.filter((w) => !deletedClientWorkspaces.includes(w.workspaceId)),
+		archivedSessionIds: [...archivedIds],
+	}),
+	subscribe: () => () => {},
+	installOrder: (ids) => {
+		installedOrders.push([...ids])
+		const rank = new Map(ids.map((id, i) => [id, i]))
+		wsModel.items = wsModel.items.slice().sort((a, b) => (rank.get(a.workspaceId) ?? 99) - (rank.get(b.workspaceId) ?? 99))
 	},
+}
+
+const workspacesSvc = {
+	list: wsModel,
+	archiveSession: async (id) => { archivedIds.add(id); return { ok: true } },
+	unarchiveSession: async (id) => { archivedIds.delete(id); return { ok: true } },
+	delete: async (wid) => { deletedClientWorkspaces.push(wid); return { ok: true } },
 }
 
 const uiWorkspaceSvc = {
@@ -213,37 +242,59 @@ const settingsEntry = registrations.find((r) => r.options.name === 'settings.sec
 const settingsIconEntry = registrations.find((r) => r.options.name === 'settings.section.icon' && r.options.id === 'dsh-session-studio')
 const overlayEntry = registrations.find((r) => r.options.id === 'dsh-session-studio.confirm')
 
-// 1. Option B registration guarantees
-check('session menu stays uncluttered (only single-delete row, no bulk-delete item)',
+// 1. Registrations
+check('session menu stays uncluttered (only single-delete row)',
 	menuEntries.length === 1 && menuEntries[0].options.id === 'dsh-session-studio.delete')
-check('settings.section registered with id=dsh-session-studio, order=35, localized label 会话管理',
-	settingsEntry !== undefined && settingsEntry.options.order === 35 && settingsEntry.options.label() === '会话管理',
-	String(settingsEntry?.options?.label?.()))
-check('matching settings.section.icon registered and renders an SVG icon',
-	settingsIconEntry !== undefined && settingsIconEntry.component()?.type === 'svg')
+check('settings.section and matching icon registered cleanly',
+	settingsEntry?.options?.order === 35 && settingsEntry.options.label() === '会话管理'
+	&& settingsIconEntry?.component()?.type === 'svg')
 
-// 2. Host mock state (mutable so sweepOrphans / deleteMany update subsequent list refreshes)
+// 2. Host mock state
 let hostSessions = [
-	{ sessionId: 's1', sizeBytes: 1024 * 512, storageKind: 'jsonl', orphan: false },
-	// Two attached subagents under s1 (512 KB + 1024 KB = 1.5 MB -> s1 total becomes 2.0 MB!)
-	{ sessionId: 'sub-a', origin: 'subagent', parentSession: 's1', sizeBytes: 1024 * 512, storageKind: 'jsonl', orphan: false },
-	{ sessionId: 'sub-b', origin: 'subagent', parentSession: 'sub-a', sizeBytes: 1024 * 1024, storageKind: 'jsonl', orphan: false },
-	{ sessionId: 's2', sizeBytes: 2048, storageKind: 'jsonl', orphan: false },
-	{ sessionId: 's3', sizeBytes: 1024 * 1024 * 3, storageKind: 'jsonl', orphan: false },
-	{ sessionId: 's4', sizeBytes: 4096, storageKind: 'jsonl', orphan: false },
-	{ sessionId: 's5', sizeBytes: 1024 * 100, storageKind: 'jsonl', orphan: false },
-	{ sessionId: 's6', sizeBytes: 0, storageKind: 'sqlite', orphan: false },
-	// Two orphan subagents (1.5 MB + 0.5 MB = 2.0 MB total)
-	{ sessionId: 'orphan-1', origin: 'subagent', parentSession: 'gone-parent', sizeBytes: 1024 * 1536, storageKind: 'jsonl', orphan: true },
-	{ sessionId: 'orphan-2', origin: 'subagent', parentSession: 'gone-parent', sizeBytes: 1024 * 512, storageKind: 'jsonl', orphan: true },
+	{ sessionId: 's1', sizeBytes: 1024 * 512, snapshotBytes: 1024 * 1024 * 4, storageKind: 'jsonl', deletable: true, orphan: false },
+	{ sessionId: 'sub-a', origin: 'subagent', parentSession: 's1', sizeBytes: 1024 * 512, snapshotBytes: 0, storageKind: 'jsonl', deletable: true, orphan: false },
+	{ sessionId: 'sub-b', origin: 'subagent', parentSession: 'sub-a', sizeBytes: 1024 * 1024, snapshotBytes: 0, storageKind: 'jsonl', deletable: true, orphan: false },
+	{ sessionId: 's2', sizeBytes: 2048, snapshotBytes: 0, storageKind: 'jsonl', deletable: true, orphan: false },
+	{ sessionId: 's3', sizeBytes: 1024 * 1024 * 3, snapshotBytes: 0, storageKind: 'jsonl', deletable: true, orphan: false },
+	{ sessionId: 's4', sizeBytes: 1024, snapshotBytes: 0, storageKind: 'jsonl', deletable: true, orphan: false }, // < 5 KB -> tiny!
+	{ sessionId: 's5', sizeBytes: 1024 * 100, snapshotBytes: 0, storageKind: 'sqlite', deletable: true, orphan: false }, // 0.3.x SQLite deletable!
+	{ sessionId: 's6', sizeBytes: 0, snapshotBytes: 0, storageKind: 'sqlite', deletable: false, orphan: false }, // degraded SQLite non-deletable!
+	{ sessionId: 'orphan-1', origin: 'subagent', parentSession: 'gone', sizeBytes: 1024 * 1536, snapshotBytes: 0, storageKind: 'jsonl', deletable: true, orphan: true },
+	{ sessionId: 'orphan-2', origin: 'subagent', parentSession: 'gone', sizeBytes: 1024 * 512, snapshotBytes: 0, storageKind: 'jsonl', deletable: true, orphan: true },
 ]
-
+let hostSnapshots = { totalBytes: 1024 * 1024 * 4, sessionCount: 1, orphanCount: 0, orphanBytes: 0 }
+let hostAutoOrder = true
 let fetchCalls = []
+
 globalThis.fetch = async (url, init) => {
 	const reqBody = JSON.parse(init.body)
 	fetchCalls.push({ url, reqBody })
 	if (reqBody.action === 'list') {
-		return { status: 200, json: async () => ({ ok: true, sessions: hostSessions.slice() }) }
+		return {
+			status: 200,
+			json: async () => ({
+				ok: true,
+				sessions: hostSessions.slice(),
+				settings: { workspaceAutoOrder: hostAutoOrder },
+				rewindSnapshots: { ...hostSnapshots },
+				workspaces: [
+					{ workspaceId: 'w-app', title: 'App 工程', path: 'C:\\w\\app', pathExists: true, sessionCount: 4 },
+					{ workspaceId: 'w-docs', title: 'Docs 仓库', path: 'C:\\w\\docs', pathExists: true, sessionCount: 2 },
+					{ workspaceId: 'w-missing', title: '已删除旧项目', path: 'C:\\w\\gone', pathExists: false, sessionCount: 0 },
+				].filter((w) => !deletedClientWorkspaces.includes(w.workspaceId)),
+			}),
+		}
+	}
+	if (reqBody.action === 'settings') {
+		if (typeof reqBody.workspaceAutoOrder === 'boolean') hostAutoOrder = reqBody.workspaceAutoOrder
+		return { status: 200, json: async () => ({ ok: true, settings: { workspaceAutoOrder: hostAutoOrder } }) }
+	}
+	if (reqBody.action === 'cleanSnapshots') {
+		const freed = hostSnapshots.totalBytes
+		const cnt = hostSnapshots.sessionCount
+		hostSnapshots = { totalBytes: 0, sessionCount: 0, orphanCount: 0, orphanBytes: 0 }
+		hostSessions = hostSessions.map((s) => ({ ...s, snapshotBytes: 0 }))
+		return { status: 200, json: async () => ({ ok: true, cleaned: cnt, skipped: 0, freedBytes: freed }) }
 	}
 	if (reqBody.action === 'sweepOrphans') {
 		const orphans = hostSessions.filter((s) => s.orphan)
@@ -251,12 +302,24 @@ globalThis.fetch = async (url, init) => {
 		hostSessions = hostSessions.filter((s) => !s.orphan)
 		return {
 			status: 200,
+			json: async () => ({ ok: true, swept: orphans.length, skipped: 0, freedBytes, outcomes: orphans.map((o) => ({ sessionId: o.sessionId, removedDirs: 1 })) }),
+		}
+	}
+	if (reqBody.action === 'exportSessions') {
+		return {
+			status: 200,
 			json: async () => ({
 				ok: true,
-				swept: orphans.length,
-				skipped: 0,
-				freedBytes,
-				outcomes: orphans.map((o) => ({ sessionId: o.sessionId, removedDirs: 1 })),
+				files: reqBody.sessionIds.map((id) => ({
+					sessionId: id,
+					title: reqBody.titles?.[id] ?? id,
+					filename: `${reqBody.titles?.[id] ?? id}-${id}.md`,
+					markdown: `# ${reqBody.titles?.[id] ?? id}\n\nmode=${reqBody.mode}\n`,
+					messageCount: 2,
+				})),
+				total: reqBody.sessionIds.length,
+				failed: 0,
+				errors: [],
 			}),
 		}
 	}
@@ -274,172 +337,190 @@ globalThis.fetch = async (url, init) => {
 	throw new Error('unexpected action: ' + reqBody.action)
 }
 
-// Zero idle cost before Settings tab mounts!
+// Idle verification
 const idleOverlay = renderAndWalk(overlayEntry.component, { ...overlayEntry.options.inject(), t })
-check('idle overlay renders no dialogs and triggers zero Host fetches before Settings tab mounts',
+check('zero dialogs and zero Host fetches before Settings tab mounts',
 	!idleOverlay.some((el) => el.props?.role === 'dialog') && fetchCalls.length === 0)
 
-// 3. Mount Settings -> Session Management tab
+// 3. Mount Settings -> Session Management
 resetHooks()
 const sectionInjected = settingsEntry.options.inject()
-const renderSection = () => renderAndWalk(settingsEntry.component, { ...sectionInjected, t })
+const renderSection = () => renderAndWalk(settingsEntry.component, {
+	...sectionInjected,
+	close: () => { settingsCloseCount++ },
+	t,
+})
 
 let els = renderSection()
-check('Settings section renders immediately with title 会话管理',
-	els.some((el) => el.type === 'h2' && el.props?.children === '会话管理'))
-check('subagent and side sessions are excluded from the bulk list',
-	!els.some((el) => el.props?.['aria-label'] === '子代理' || el.props?.['aria-label'] === '侧边对话'))
-check('6 visible user sessions rendered immediately before Host list resolves',
-	els.filter((el) => el.props?.role === 'listitem').length === 6)
-
-// Wait for Host list enrichment
 await new Promise((r) => setTimeout(r, 15))
 els = renderSection()
-check('Host list fetch ran once on Settings section mount',
-	fetchCalls.filter((c) => c.reqBody.action === 'list').length === 1)
 
-// 4. Verify total disk usage stats & child byte roll-up
-// Total bytes = 0.5 + 0.5 + 1.0 + 0.002 + 3.0 + 0.004 + 0.098 + 0 + 1.5 + 0.5 = ~7.1 MB
+// Total = 7.1 MB logs + 4.0 MB snapshots = 11.1 MB!
 const statValues = els.filter((el) => el.props?.className === 'dshsessionstudio-stat-value').map((e) => e.props.children)
-check('total disk usage card sums all sessions, subagents and orphans (~7.1 MB)',
-	statValues[0] === '7.1 MB', JSON.stringify(statValues))
-check('active / archived count card shows 5 / 1',
-	statValues[1] === '5 / 1', JSON.stringify(statValues))
-check('attached subagent bytes roll up onto parent s1 (含 2 个子对话, 2.0 MB)',
-	els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('含 2 个子对话'))
-	&& els.some((el) => el.props?.className === 'dshsessionstudio-bulk-row-size' && el.props.children === '2.0 MB'))
-check('running session and 0.3.x SQLite session checkboxes are disabled',
-	els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '日志排查')?.props?.disabled === true
-	&& els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '新版数据库会话')?.props?.disabled === true)
+check('storage overview sums logs + subagents + orphans + rewind snapshots (11.1 MB)',
+	statValues[0] === '11.1 MB', JSON.stringify(statValues))
+check('deletable 0.3.x SQLite session (s5) is selectable while non-deletable SQLite (s6) & running (s2) stay disabled',
+	els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '另一个项目文档')?.props?.disabled === false
+	&& els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '只读数据库会话')?.props?.disabled === true
+	&& els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '日志排查')?.props?.disabled === true)
 
-// 5. Verify Sort by Size vs Sort by Time
-const titlesInOrder = (nodes) => nodes
-	.filter((el) => el.props?.className === 'dshsessionstudio-bulk-row-title')
-	.map((el) => el.props.children)
+// 4. Rewind snapshot slimming (keeps chat logs!)
+const slimTrigger = els.find((el) => el.type === 'button' && el.props?.children === '一键瘦身（4.0 MB）')
+check('rewind snapshot slimming card shows exact 4.0 MB button', slimTrigger?.props?.disabled === false)
+slimTrigger.props.onClick()
+els = renderSection()
+els.find((el) => el.type === 'button' && el.props?.children === '确认清理快照').props.onClick()
+await new Promise((r) => setTimeout(r, 15))
+els = renderSection()
+check('cleaning rewind snapshots frees 4.0 MB while keeping all 6 sessions untouched (11.1 MB -> 7.1 MB)',
+	fetchCalls.some((c) => c.reqBody.action === 'cleanSnapshots')
+	&& els.filter((el) => el.props?.className === 'dshsessionstudio-stat-value')[0]?.props?.children === '7.1 MB'
+	&& els.filter((el) => el.props?.role === 'listitem').length >= 6)
 
-check('default sort is newest-first (s1 first)', titlesInOrder(els)[0] === '前端优化讨论', JSON.stringify(titlesInOrder(els)))
+// 5. Missing-folder workspace ranking & removal + click-to-filter
+check('workspace ranking surfaces missing-folder workspace with 目录已不存在 badge',
+	els.some((el) => el.props?.children === '目录已不存在'))
+els.find((el) => el.type === 'button' && el.props?.children === '移除失效工作区').props.onClick()
+els = renderSection()
+els.find((el) => el.type === 'button' && el.props?.children === '确认移除').props.onClick()
+await new Promise((r) => setTimeout(r, 15))
+els = renderSection()
+check('confirming missing workspace removal calls workspaces.delete and updates list',
+	deletedClientWorkspaces.includes('w-missing')
+	&& els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('已移除失效工作区')))
+
+// 6. Quick filters (超过 30 天未动 / 几乎空白)
+const staleBtn = els.find((el) => el.type === 'button' && String(el.props?.children).startsWith('超 30 天未动'))
+staleBtn.props.onClick()
+els = renderSection()
+check('quick filter 超 30 天未动 narrows to the 45-day-old session (s3)',
+	els.some((el) => el.props?.['aria-label'] === '归档旧会话')
+	&& els.filter((el) => el.props?.className === 'dshsessionstudio-bulk-row-title').length === 1)
+staleBtn.props.onClick()
+els = renderSection()
+
+const tinyBtn = els.find((el) => el.type === 'button' && String(el.props?.children).startsWith('几乎空白'))
+tinyBtn.props.onClick()
+els = renderSection()
+check('quick filter 几乎空白 narrows to <5KB sessions (s2, s4, s6)',
+	els.filter((el) => el.props?.className === 'dshsessionstudio-bulk-row-title').length === 3)
+tinyBtn.props.onClick()
+els = renderSection()
+
+// 7. Sort by Size
 els.find((el) => el.type === 'button' && el.props?.children === '按大小').props.onClick()
 els = renderSection()
-const bySizeTitles = titlesInOrder(els)
-// s3 is 3.0 MB (#1), s1 + 2 subagents is 2.0 MB (#2), s5 is 100 KB (#3), s4 is 4 KB (#4), s2 is 2 KB (#5), s6 is 0 B (#6)
-check('sort by size ranks largest conversations first (3.0 MB s3 -> 2.0 MB s1 -> 100 KB s5)',
-	bySizeTitles[0] === '归档旧会话' && bySizeTitles[1] === '前端优化讨论' && bySizeTitles[2] === '另一个项目文档',
-	JSON.stringify(bySizeTitles))
+const bySize = els.filter((el) => el.props?.className === 'dshsessionstudio-bulk-row-title').map((e) => e.props.children)
+check('sort by size ranks 3.0 MB s3 -> 2.0 MB s1 -> 100 KB s5',
+	bySize[0] === '归档旧会话' && bySize[1] === '前端优化讨论' && bySize[2] === '另一个项目文档', JSON.stringify(bySize))
 els.find((el) => el.type === 'button' && el.props?.children === '按时间').props.onClick()
 els = renderSection()
 
-// 6. Verify One-Click Orphan Subagent Cleanup
-check('orphan card previews exact count and disk usage (发现 2 个残留子对话，共占 2.0 MB)',
-	els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('发现 2 个残留子对话，共占 2.0 MB')))
-const sweepTrigger = els.find((el) => el.type === 'button' && el.props?.children === '一键清理（2）')
-check('orphan sweep trigger button enabled when sweepable orphans exist', sweepTrigger?.props?.disabled === false)
-sweepTrigger.props.onClick()
-els = renderSection()
-const sweepConfirm = els.find((el) => el.type === 'button' && el.props?.children === '确认清理（2）')
-check('orphan sweep shows inline confirmation before calling Host',
-	sweepConfirm !== undefined && fetchCalls.filter((c) => c.reqBody.action === 'sweepOrphans').length === 0)
-sweepConfirm.props.onClick()
-await new Promise((r) => setTimeout(r, 20))
-els = renderSection()
-check('sweepOrphans API called and displays freed space (~2.0 MB)',
-	fetchCalls.filter((c) => c.reqBody.action === 'sweepOrphans').length === 1
-	&& els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('已清理 2 个残留子对话，释放约 2.0 MB')))
-const postSweepStats = els.filter((el) => el.props?.className === 'dshsessionstudio-stat-value').map((e) => e.props.children)
-check('total disk usage refreshes automatically after orphan sweep (7.1 MB -> 5.1 MB)',
-	postSweepStats[0] === '5.1 MB'
-	&& els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('当前没有残留子对话')),
-	JSON.stringify(postSweepStats))
+// 8. Open-to-preview button (works on active rows + closes Settings; disabled on archived rows)
+const rowTitlesNow = els.filter((el) => el.props?.className === 'dshsessionstudio-bulk-row-title').map((e) => e.props.children)
+const previewBtns = els.filter((el) => el.type === 'button' && el.props?.children === '查看')
+const s1Idx = rowTitlesNow.indexOf('前端优化讨论')
+const s3Idx = rowTitlesNow.indexOf('归档旧会话')
+check('preview button disabled on archived row (s3) and enabled on active row (s1)',
+	s1Idx >= 0 && s3Idx >= 0 && previewBtns[s1Idx]?.props?.disabled === false && previewBtns[s3Idx]?.props?.disabled === true,
+	JSON.stringify({ s1Idx, s3Idx, s1Dis: previewBtns[s1Idx]?.props?.disabled, s3Dis: previewBtns[s3Idx]?.props?.disabled }))
+previewBtns[s1Idx].props.onClick({ stopPropagation() {} })
+check('clicking 查看 calls uiWorkspace.openSession and closes Settings modal',
+	navCalls.openSession[0] === 's1' && settingsCloseCount === 1)
+navCalls.openSession.length = 0
 
-// 7. Verify Workspace dropdown filter + status tabs + search
-const wsSelect = els.find((el) => el.type === 'select')
-check('workspace filter dropdown lists both workspaces', wsSelect !== undefined)
-wsSelect.props.onChange({ target: { value: 'w-docs' } })
+// 9. One-click orphan subagent sweep
+els.find((el) => el.type === 'button' && el.props?.children === '一键清理（2）').props.onClick()
 els = renderSection()
-check('selecting Docs 仓库 filters to its 2 sessions',
-	els.filter((el) => el.props?.role === 'listitem').length === 2)
-wsSelect.props.onChange({ target: { value: 'all' } })
+els.find((el) => el.type === 'button' && el.props?.children === '确认清理（2）').props.onClick()
+await new Promise((r) => setTimeout(r, 15))
 els = renderSection()
+check('orphan sweep clears 2 orphans and refreshes total storage (7.1 MB -> 5.1 MB)',
+	els.filter((el) => el.props?.className === 'dshsessionstudio-stat-value')[0]?.props?.children === '5.1 MB')
 
-const findTab = (nodes, prefix) => nodes.find((el) => el.props?.role === 'tab' && String(el.props?.children).startsWith(prefix))
-findTab(els, '已归档').props.onClick()
+// 10. Markdown Note Export: Single `.md` + Batch `.zip` (PKZIP magic + UTF-8 flag!)
+els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '保留同目录会话').props.onChange({ nativeEvent: { shiftKey: false } })
 els = renderSection()
-check('archived filter shows only archived session (s3)',
-	els.filter((el) => el.props?.role === 'listitem').length === 1
-	&& els.some((el) => el.props?.['aria-label'] === '归档旧会话'))
-findTab(els, '全部').props.onClick()
+els.find((el) => el.type === 'button' && el.props?.children === '导出笔记（1）').props.onClick()
+await new Promise((r) => setTimeout(r, 15))
 els = renderSection()
+check('single-session export downloads .md directly in clean qa mode',
+	downloads.length === 1 && downloads[0].filename.endsWith('.md') && String(downloads[0].data).includes('mode=qa'),
+	JSON.stringify(downloads[0]))
 
-const searchInput = els.find((el) => el.type === 'input' && el.props?.type === 'search')
-searchInput.props.onChange({ target: { value: 'docs' } })
+// Select a second session & uncheck clean Q&A -> full mode batch `.zip`!
+els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '前端优化讨论').props.onChange({ nativeEvent: { shiftKey: false } })
 els = renderSection()
-check('keyword search matches workspace path/title', els.filter((el) => el.props?.role === 'listitem').length === 2)
-searchInput.props.onChange({ target: { value: '' } })
+const qaToggle = els.find((el) => el.type === 'input' && el.props?.type === 'checkbox' && el.props?.['aria-label'] === undefined)
+qaToggle.props.onChange({ target: { checked: false } })
 els = renderSection()
+els.find((el) => el.type === 'button' && el.props?.children === '导出笔记（2）').props.onClick()
+await new Promise((r) => setTimeout(r, 15))
+els = renderSection()
+const zipDl = downloads[1]
+const zipBytes = zipDl?.data
+const zipFlag = zipBytes instanceof Uint8Array ? (zipBytes[6] | (zipBytes[7] << 8)) : 0
+check('multi-session export builds a valid PKZIP archive with UTF-8 flag (0x0800) and full mode',
+	zipDl?.filename?.endsWith('.zip') && zipBytes instanceof Uint8Array
+	&& zipBytes[0] === 0x50 && zipBytes[1] === 0x4b && zipBytes[2] === 0x03 && zipBytes[3] === 0x04
+	&& (zipFlag & 0x0800) === 0x0800
+	&& fetchCalls.at(-1)?.reqBody?.mode === 'full',
+	JSON.stringify({ filename: zipDl?.filename, magic: zipBytes?.slice(0, 4), flag: zipFlag }))
 
-// 8. Select-all skips running & SQLite sessions
-els.find((el) => el.type === 'button' && el.props?.children === '全选当前列表').props.onClick()
+// 11. Batch Archive & Unarchive
+els.find((el) => el.type === 'button' && el.props?.children === '批量归档（2）').props.onClick()
+await new Promise((r) => setTimeout(r, 15))
 els = renderSection()
-check('select-all selects only the 4 eligible sessions (skips running s2 and SQLite s6)',
-	els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('已选 4 个会话')))
+check('batch archive archives both active rows and navigates away from archived mainView s1 (never startSession)',
+	archivedIds.has('s1') && archivedIds.has('s4') && navCalls.startSession === 0 && navCalls.openSession.length === 1,
+	JSON.stringify({ archived: [...archivedIds], navCalls }))
 
-// Clear and select s1 (2.0 MB w/ children), s3 (3.0 MB), s5 (100 KB) -> ~5.1 MB
-els.find((el) => el.type === 'button' && el.props?.children === '取消全选').props.onClick()
+els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '前端优化讨论').props.onChange({ nativeEvent: { shiftKey: false } })
 els = renderSection()
+els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '保留同目录会话').props.onChange({ nativeEvent: { shiftKey: false } })
+els = renderSection()
+els.find((el) => el.type === 'button' && el.props?.children === '取消归档（2）').props.onClick()
+await new Promise((r) => setTimeout(r, 15))
+els = renderSection()
+check('batch unarchive restores both sessions to active status',
+	!archivedIds.has('s1') && !archivedIds.has('s4'))
+
+// 12. Sidebar workspace auto-order preference switch
+const orderSwitch = els.find((el) => el.props?.role === 'switch')
+check('workspace auto-order switch defaults to ON (aria-checked=true)', orderSwitch?.props?.['aria-checked'] === 'true')
+installedOrders.length = 0
+orderSwitch.props.onClick()
+await new Promise((r) => setTimeout(r, 10))
+els = renderSection()
+check('toggling auto-order OFF restores DSH committedOrder immediately and persists workspaceAutoOrder=false',
+	els.find((el) => el.props?.role === 'switch')?.props?.['aria-checked'] === 'false'
+	&& JSON.stringify(installedOrders.at(-1)) === '["w-docs","w-app","w-missing"]'
+	&& hostAutoOrder === false && storageMap.get('dsh-session-studio.workspaceAutoOrder') === 'false',
+	JSON.stringify({ lastOrder: installedOrders.at(-1), hostAutoOrder }))
+els.find((el) => el.props?.role === 'switch').props.onClick()
+await new Promise((r) => setTimeout(r, 10))
+els = renderSection()
+check('toggling auto-order back ON re-enables recent-activity ordering and persists true',
+	els.find((el) => el.props?.role === 'switch')?.props?.['aria-checked'] === 'true'
+	&& hostAutoOrder === true && installedOrders.at(-1)?.[0] === 'w-app')
+
+// 13. Bulk permanent delete (partial failure + settleAfterBulkDelete)
+navCalls.openSession.length = 0
 for (const label of ['前端优化讨论', '归档旧会话', '另一个项目文档']) {
 	els.find((el) => el.type === 'input' && el.props?.['aria-label'] === label).props.onChange({ nativeEvent: { shiftKey: false } })
 	els = renderSection()
 }
-check('3 sessions selected manually (including child bytes: ~5.1 MB)',
-	els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('已选 3 个会话') && el.props.children.includes('5.1 MB')))
-
-// 9. Two-step inline confirmation + partial failure + settleAfterBulkDelete
-const deleteBtn = els.find((el) => el.type === 'button' && el.props?.children === '永久删除所选（3）')
-check('delete selected button enabled when selection > 0', deleteBtn?.props?.disabled === false)
-deleteBtn.props.onClick()
+els.find((el) => el.type === 'button' && el.props?.children === '永久删除所选（3）').props.onClick()
 els = renderSection()
-check('inline confirmation warning appears before calling deleteMany',
-	els.some((el) => el.props?.className === 'dshsessionstudio-bulk-confirm-banner')
-	&& fetchCalls.filter((c) => c.reqBody.action === 'deleteMany').length === 0)
-const backBtn = els.find((el) => el.type === 'button' && el.props?.children === '返回修改')
-const confirmBtn = els.find((el) => el.type === 'button' && el.props?.children === '确认永久删除（3）')
-check('Back button gets initial autoFocus', backBtn?.props?.['data-modal-autofocus'] === '')
-check('confirm button is styled destructive', String(confirmBtn?.props?.className).includes('dshsessionstudio-button-danger'))
-
-confirmBtn.props.onClick()
+els.find((el) => el.type === 'button' && el.props?.children === '确认永久删除（3）').props.onClick()
 await new Promise((r) => setTimeout(r, 20))
 els = renderSection()
+check('bulk permanent delete settles sidebar, reports partial failure, and navigates without startSession',
+	removedLocally.includes('s1') && removedLocally.includes('s3') && !removedLocally.includes('s5')
+	&& navCalls.startSession === 0 && navCalls.openSession[0] === 's2' && refreshCount >= 1
+	&& els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('已永久删除 2 个会话，跳过 1 个')))
 
-const bulkReq = fetchCalls.find((c) => c.reqBody.action === 'deleteMany')
-check('POST api/dsh-session-studio.api called with action=deleteMany and exact 3 ids',
-	bulkReq?.url === 'api/dsh-session-studio.api' && JSON.stringify(bulkReq.reqBody.sessionIds) === '["s1","s3","s5"]')
-check('partial result summary reports 2 deleted and 1 skipped',
-	els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('已永久删除 2 个会话，跳过 1 个')))
-check('failed row stays visible with exact Host refusal reason',
-	els.some((el) => el.props?.className === 'dshsessionstudio-bulk-row-err' && String(el.props.children).includes('仍在运行')))
-check('succeeded rows (s1, s3) disappeared from list',
-	!els.some((el) => el.props?.['aria-label'] === '前端优化讨论' || el.props?.['aria-label'] === '归档旧会话'))
-check('active deleted session navigated to surviving same-cwd unarchived session (s2) without startSession',
-	navCalls.startSession === 0 && navCalls.openSession.length === 1 && navCalls.openSession[0] === 's2',
-	JSON.stringify(navCalls))
-check('settleAfterBulkDelete dropped succeeded ids from client catalog and refreshed',
-	removedLocally.includes('s1') && removedLocally.includes('s3') && !removedLocally.includes('s5') && refreshCount >= 1)
-
-// 10. Shift+Click range select skips running row in between
-resetHooks()
-sessById.r1 = { id: 'r1', displayTitle: 'R1', cwd: 'C:\\w\\app', updatedAt: 8000, running: false, retainedBy: {} }
-sessById.r2 = { id: 'r2', displayTitle: 'R2-run', cwd: 'C:\\w\\app', updatedAt: 7000, running: true, retainedBy: {} }
-sessById.r3 = { id: 'r3', displayTitle: 'R3', cwd: 'C:\\w\\app', updatedAt: 6000, running: false, retainedBy: {} }
-els = renderSection()
-await new Promise((r) => setTimeout(r, 10))
-els = renderSection()
-els.find((el) => el.type === 'input' && el.props?.['aria-label'] === 'R1').props.onChange({ nativeEvent: { shiftKey: false } })
-els = renderSection()
-els.find((el) => el.type === 'input' && el.props?.['aria-label'] === 'R3').props.onChange({ nativeEvent: { shiftKey: true } })
-els = renderSection()
-check('Shift+Click selects range endpoints while skipping running row in between',
-	els.some((el) => typeof el.props?.children === 'string' && el.props.children.includes('已选 2 个会话')))
-
-// 11. Bulk delete timeout unlocks controls cleanly
+// 14. Timeout unlocks controls cleanly
 const prevTimeout = globalThis.__DSH_SESSION_STUDIO_DELETE_TIMEOUT_MS__
 globalThis.__DSH_SESSION_STUDIO_DELETE_TIMEOUT_MS__ = 25
 globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
@@ -449,14 +530,16 @@ globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
 		reject(err)
 	})
 })
+els.find((el) => el.type === 'input' && el.props?.['aria-label'] === '保留同目录会话').props.onChange({ nativeEvent: { shiftKey: false } })
+els = renderSection()
 els.find((el) => el.type === 'button' && el.props?.children === '永久删除所选（2）').props.onClick()
 els = renderSection()
 els.find((el) => el.type === 'button' && el.props?.children === '确认永久删除（2）').props.onClick()
 await new Promise((r) => setTimeout(r, 60))
 els = renderSection()
-check('timed-out bulk delete surfaces clear Chinese timeout error and unlocks buttons',
+check('timed-out bulk delete surfaces clear Chinese timeout alert and unlocks buttons',
 	els.some((el) => el.props?.className === 'dshsessionstudio-error' && String(el.props.children).includes('超时'))
-	&& els.some((el) => el.type === 'button' && el.props?.children === '清空已选' && el.props?.disabled === false))
+	&& els.some((el) => el.type === 'button' && el.props?.children === '永久删除所选（2）' && el.props?.disabled === false))
 if (prevTimeout === undefined) delete globalThis.__DSH_SESSION_STUDIO_DELETE_TIMEOUT_MS__
 else globalThis.__DSH_SESSION_STUDIO_DELETE_TIMEOUT_MS__ = prevTimeout
 

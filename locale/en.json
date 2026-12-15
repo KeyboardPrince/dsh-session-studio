@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session studio (dsh-session-studio)",
-    "description": "A session organization studio: adds \"Delete session\" to a session row's \"...\" menu and a dedicated \"Settings → Session management\" console with total disk-usage stats, sort by size, bulk permanent deletion, and one-click orphan subagent cleanup (destroys logs, caches and rewind snapshots in place; cannot be undone), plus recent-activity sidebar workspace ordering."
+    "description": "A session organization studio: single-session permanent delete in the sidebar menu plus a full \"Settings → Session management\" console with disk & workspace storage rankings, missing-folder workspace cleanup, rewind snapshot slimming (keep chats), Markdown note export, batch archive/delete, one-click orphan subagent sweep, DSH 0.3.x SQLite deletion, and toggleable recent-activity workspace ordering."
   }
 }

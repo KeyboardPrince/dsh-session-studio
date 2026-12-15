@@ -115,12 +115,11 @@ sweepSyntheticResidue(SWEEP_HOME, [STRAY_ROOT])
 check('extraRoots are searched', !existsSync(STRAY), STRAY)
 check('a non-marker file in an extra root survives', existsSync(join(STRAY_ROOT, 'keep-me.txt')))
 
-// The mirrored trash directory name must still match the plugin's constant, or
-// this sweep silently stops looking in the right place.
+// Confirm the legacy trash directory cleanup stays removed from index.js while
+// the test guard still sweeps any old `.dsh-session-studio-trash` residue.
 const pluginSource = readFileSync(join(here, '..', 'index.js'), 'utf8')
-const pluginTrashName = /const TRASH_DIR_NAME = '([^']+)'/.exec(pluginSource)?.[1]
-check('the mirrored trash name still matches index.js',
-	pluginTrashName === '.dsh-session-studio-trash', String(pluginTrashName))
+check('index.js no longer carries deprecated trash directory constants',
+	!/const TRASH_DIR_NAME =/.test(pluginSource))
 
 rmSync(SWEEP_HOME, { recursive: true, force: true })
 

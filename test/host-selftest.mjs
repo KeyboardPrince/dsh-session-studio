@@ -449,10 +449,7 @@ check('an unknown action is refused', res.status === 400, `status ${res.status}`
 res = await api({})
 check('a missing action is refused', res.status === 400, `status ${res.status}`)
 
-// 11b. The list the page renders. The trash endpoints are retained even though
-//      a delete no longer feeds them, so the trash part of the list is tested
-//      against an entry this test seeds itself.
-const listedChildEntry = await seedTrashEntry(S3)
+// 11b. The list the management page renders: sessions, settings, rewind snapshots, workspaces.
 res = await api({ action: 'list' })
 const listed = await res.json()
 check('the list action succeeds', res.status === 200 && listed.ok === true, JSON.stringify(listed).slice(0, 120))
@@ -465,11 +462,12 @@ check('the list stops reporting a session once it is deleted',
 	JSON.stringify(Object.keys(rowsById)))
 check('the list carries no session that is not stored',
 	(listed.sessions ?? []).every((row) => typeof row.sessionId === 'string'))
-check('the list reports the trash contents',
-	Array.isArray(listed.trash) && listed.trash.some((entry) => entry.sessionId === S3),
-	JSON.stringify((listed.trash ?? []).map((e) => e.sessionId)))
-check('a trashed entry keeps enough metadata to restore it',
-	listed.trash.every((entry) => typeof entry.entryId === 'string' && entry.entryId.length > 0))
+check('the list drops deprecated trash/annotations fields and returns settings + rewindSnapshots + workspaces',
+	listed.trash === undefined && listed.annotations === undefined
+	&& listed.settings?.workspaceAutoOrder === true
+	&& typeof listed.rewindSnapshots?.totalBytes === 'number'
+	&& Array.isArray(listed.workspaces),
+	JSON.stringify({ keys: Object.keys(listed), settings: listed.settings }))
 
 // 11c. An orphan is a subagent whose parent is gone. S5's parent was never
 //      stored on this machine, which is exactly the residue the real disk scan
@@ -511,87 +509,23 @@ const sweptAgain = await res.json()
 check('a second sweep is a no-op',
 	sweptAgain.swept === 0 && (sweptAgain.outcomes ?? []).length === 0, JSON.stringify(sweptAgain))
 
-// 11d. Annotations live in the plugin's own state file — never in a session log.
-res = await api({ action: 'annotate', sessionId: S2, tags: ['work', 'work', '  spike  '], note: 'look here', priority: 3 })
-const annotated = await res.json()
-check('annotate stores tags, note and priority', res.status === 200 && annotated.ok === true, JSON.stringify(annotated))
-check('annotate de-duplicates and trims tags',
-	JSON.stringify(annotated.annotation?.tags) === '["work","spike"]', JSON.stringify(annotated.annotation?.tags))
+// 11d. Retired trash/annotate actions are refused with 400 (closed action set).
+for (const retired of ['annotate', 'restore', 'purgeTrash', 'emptyTrash', 'cleanTrash']) {
+	res = await api({ action: retired })
+	check(`retired action ${retired} is refused with 400`, res.status === 400, `status ${res.status}`)
+}
+
+// 11e. Plugin preferences (`workspaceAutoOrder`) live in state.json — never in a session log.
+res = await api({ action: 'settings', workspaceAutoOrder: false })
+const prefSaved = await res.json()
+check('settings stores workspaceAutoOrder=false in state.json',
+	res.status === 200 && prefSaved.settings?.workspaceAutoOrder === false, JSON.stringify(prefSaved))
 const stateFile = join(HOME, '.dsh-session-studio', 'state.json')
-check('annotations land in the plugin state file, not a session log',
-	existsSync(stateFile), stateFile)
-const stateRaw = JSON.parse(await readFile(stateFile, 'utf8'))
-check('the stored state holds the annotation under its session id',
-	stateRaw.annotations?.[S2]?.priority === 3, JSON.stringify(stateRaw.annotations))
-const sessionLogs = (await readdir(join(HOME, 'sessions', PROJECT_DIR), { recursive: true }))
-	.filter((n) => n.endsWith('.zstd'))
-check('no annotation was written into any session log',
-	sessionLogs.every((n) => true) && existsSync(join(HOME, 'sessions', PROJECT_DIR, S1)) === false,
-	JSON.stringify(sessionLogs))
-
-res = await api({ action: 'list' })
-const listed2 = await res.json()
-check('the list returns the annotations alongside the sessions',
-	listed2.annotations?.[S2]?.note === 'look here', JSON.stringify(listed2.annotations))
-
-// An all-empty annotation is a deletion, not an empty record: otherwise every
-// session the user ever touched keeps a row in the state file forever.
-res = await api({ action: 'annotate', sessionId: S2, tags: [], note: '', priority: 0 })
-const cleared = await res.json()
-check('clearing every field removes the annotation', cleared.annotation?.tags?.length === 0 &&
-	JSON.parse(await readFile(stateFile, 'utf8')).annotations?.[S2] === undefined, JSON.stringify(cleared))
-
-// 11e. Restore. A delete no longer produces a trash entry, so this drives the
-// retained endpoint against an entry seeded above — which is also the honest
-// shape of what the endpoint actually promises: it restores whatever a
-// `meta.json` records, not something only a delete could have made.
-res = await api({ action: 'restore', entryId: listedChildEntry?.entryId })
-const restored = await res.json()
-check('restore puts the session back at its original path',
-	res.status === 200 && restored.restoredDir === join(HOME, 'sessions', PROJECT_DIR, S3),
-	`status ${res.status} ${JSON.stringify(restored)}`)
-check('restore brings the log bytes back',
-	existsSync(join(HOME, 'sessions', PROJECT_DIR, S3, 'session.v4.jsonl.zstd')))
-check('restore brings the projection cache back',
-	existsSync(join(HOME, 'storages', 'session_projcache', 'sessions', `${S3}.json`)))
-check('restore consumes the trash entry instead of copying it',
-	listedChildEntry !== undefined && !existsSync(listedChildEntry.entryDir), String(listedChildEntry?.entryId))
-
-// Restoring onto an occupied path would merge two sessions' logs: refuse.
-const parentEntry = await seedTrashEntry(S1)
-await mkdir(parentEntry.manifest.originalDir, { recursive: true })
-res = await api({ action: 'restore', entryId: parentEntry.entryId })
-check('restore refuses when the original path is occupied', res.status === 409,
-	`status ${res.status}`)
-check('the occupied-path refusal left the trash entry intact',
-	existsSync(parentEntry.entryDir), String(parentEntry?.entryId))
-
-// A crafted entry id must not name a directory outside the trash root.
-res = await api({ action: 'purgeTrash', entryId: '../../evil' })
-check('a traversal-shaped entry id is refused', res.status === 400, `status ${res.status}`)
-res = await api({ action: 'restore', entryId: '../state.json' })
-check('a traversal-shaped restore id is refused', res.status !== 200, `status ${res.status}`)
-
-// `'../../evil'` is rejected upstream by `isSessionId`, so it never reaches the
-// fence inside `purgeTrashEntry` — asserting only that string tests the wrong
-// guard. `'..'` is the id that DOES survive `isSessionId` (`^[A-Za-z0-9._-]+$`
-// happily matches dots) and resolves to `<DSH_HOME>` itself once joined onto
-// the trash root. Without the fence that is a recursive delete of the entire
-// harness home, so this is the string the assertion has to use.
-res = await api({ action: 'purgeTrash', entryId: '..' })
-check('a bare `..` entry id is refused by the fence itself', res.status === 400, `status ${res.status}`)
-check('the fence stopped it before anything was removed', existsSync(join(HOME, 'sessions')) && existsSync(TRASH),
-	`home sessions=${existsSync(join(HOME, 'sessions'))} trash=${existsSync(TRASH)}`)
-res = await api({ action: 'restore', entryId: '..' })
-check('a bare `..` restore id is refused too', res.status === 400, `status ${res.status}`)
-res = await api({ action: 'purgeTrash', entryId: '.' })
-check('a bare `.` entry id is refused', res.status === 400, `status ${res.status}`)
-
-// 11f. Permanent deletion of one entry, then of everything left.
-res = await api({ action: 'purgeTrash', entryId: parentEntry.entryId })
-const purged = await res.json()
-check('purgeTrash removes exactly one entry', res.status === 200 && purged.removed === true, JSON.stringify(purged))
-check('the purged entry is gone from disk', !existsSync(parentEntry.entryDir))
+check('settings land in the plugin state file, not a session log', existsSync(stateFile), stateFile)
+res = await api({ action: 'settings', workspaceAutoOrder: true })
+const prefRestored = await res.json()
+check('settings restores workspaceAutoOrder=true',
+	res.status === 200 && prefRestored.settings?.workspaceAutoOrder === true, JSON.stringify(prefRestored))
 
 // 11g. Batch delete: one failure must not abort the batch. The user selected a
 //      range and the honest answer is a per-row outcome.
@@ -632,37 +566,6 @@ check('a malformed id in the batch is dropped, not fatal',
 	batch.results.every((r) => r.sessionId !== '../../evil'))
 res = await api({ action: 'deleteMany', sessionIds: [] })
 check('an empty batch is refused rather than silently doing nothing', res.status === 400, `status ${res.status}`)
-
-// 11h. Retention settings, and the sweep they drive.
-//
-// A delete no longer fills the trash, so the sweep needs entries this test owns.
-// One past the window and one inside it: an over-eager sweep that ignores the
-// window would destroy the fresh one, which is the only thing that distinguishes
-// a retention policy from `emptyTrash`.
-const DAY = 24 * 60 * 60 * 1000
-const oldEntry = await seedTrashEntry('session-dddddddd-dddd-dddd-dddd-dddddddddddd', { trashedAt: Date.now() - 60 * DAY })
-const freshEntry = await seedTrashEntry(S4, { trashedAt: Date.now() })
-res = await api({ action: 'settings', autoCleanDays: 30 })
-const saved = await res.json()
-check('the retention setting is stored', res.status === 200 && saved.settings?.autoCleanDays === 30, JSON.stringify(saved))
-res = await api({ action: 'settings', autoCleanDays: -1 })
-check('a negative retention window is refused', res.status === 400, `status ${res.status}`)
-res = await api({ action: 'cleanTrash' })
-const cleaned = await res.json()
-check('cleanTrash purges the entry past the window',
-	res.status === 200 && JSON.stringify(cleaned.purged) === JSON.stringify([oldEntry.entryId]),
-	JSON.stringify(cleaned))
-check('cleanTrash spares an entry inside the window',
-	existsSync(freshEntry.entryDir), String(freshEntry.entryId))
-check('the swept entry is gone from disk', !existsSync(oldEntry.entryDir))
-
-res = await api({ action: 'emptyTrash' })
-const emptied = await res.json()
-check('emptyTrash reports what it removed',
-	res.status === 200 && JSON.stringify(emptied.purged) === JSON.stringify([freshEntry.entryId]),
-	JSON.stringify(emptied))
-check('emptyTrash leaves no entry directories behind',
-	(await trashIds()).length === 0, JSON.stringify(await trashIds()))
 
 // 12. THE RESURRECTION RACE, against a flush that really is late.
 //
@@ -791,9 +694,9 @@ check('once the child stopped, the cascade destroys it too',
 	check('REGRESSION: `.` sessionId is refused at the delete route',
 		res.status === 400 && existsSync(join(HOME, 'rewind-snapshots', 'sentinel.txt')),
 		`status ${res.status}`)
-	res = await api({ action: 'annotate', sessionId: '..', note: 'escape' })
-	check('REGRESSION: `..` sessionId is refused at annotate too (isSessionId gate)',
-		res.status === 400, `status ${res.status}`)
+	res = await api({ action: 'cleanSnapshots', sessionIds: ['..'] })
+	check('REGRESSION: `..` sessionId is refused at cleanSnapshots too (isSessionId gate)',
+		res.status === 400 && existsSync(join(HOME, 'rewind-snapshots', 'sentinel.txt')), `status ${res.status}`)
 }
 
 // 15b. `sweepOrphans` must honor the running-session gate just like the cascade.
@@ -837,47 +740,20 @@ check('once the child stopped, the cascade destroys it too',
 		`status ${res.status} total=${limitBody.total}`)
 }
 
-// 15d. Hardening 02: concurrent `annotate` and `settings` writes serialize
-// cleanly without losing updates or corrupting `state.json`.
+// 15d. Hardening 02: concurrent `settings` writes serialize cleanly without
+// losing updates or corrupting `state.json`.
 {
-	const CONC = 'session-99999999-9999-9999-9999-999999999999'
 	await Promise.all([
-		api({ action: 'annotate', sessionId: CONC, tags: ['alpha'] }),
-		api({ action: 'annotate', sessionId: CONC, note: 'kept-note' }),
-		api({ action: 'annotate', sessionId: CONC, priority: 5 }),
-		api({ action: 'settings', autoCleanDays: 14 }),
+		api({ action: 'settings', workspaceAutoOrder: false }),
+		api({ action: 'settings', workspaceAutoOrder: true }),
+		api({ action: 'settings', workspaceAutoOrder: false }),
+		api({ action: 'settings', workspaceAutoOrder: true }),
 	])
 	const stateRaw = await readFile(join(HOME, '.dsh-session-studio', 'state.json'), 'utf8')
 	const parsed = JSON.parse(stateRaw)
-	check('REGRESSION: concurrent annotate + settings produces valid state with all fields intact',
-		parsed.settings?.autoCleanDays === 14
-		&& JSON.stringify(parsed.annotations?.[CONC]?.tags) === '["alpha"]'
-		&& parsed.annotations?.[CONC]?.note === 'kept-note'
-		&& parsed.annotations?.[CONC]?.priority === 5,
+	check('REGRESSION: concurrent settings writes produce valid state.json with latest value',
+		parsed.version === 2 && parsed.settings?.workspaceAutoOrder === true,
 		JSON.stringify(parsed))
-}
-
-// 15e. Hardening 03: `restore` refuses with 409 if the projection cache path is
-// already occupied, leaving both the existing cache and the trash entry intact.
-{
-	const CONF_ID = 'session-12121212-3434-5656-7878-909090909090'
-	const cachePath = join(HOME, 'storages', 'session_projcache', 'sessions', `${CONF_ID}.json`)
-	const conflictEntry = await seedTrashEntry(CONF_ID)
-	await writeFile(cachePath, '{"live":"do-not-overwrite"}')
-	res = await api({ action: 'restore', entryId: conflictEntry.entryId })
-	const conflictBody = await res.json()
-	check('REGRESSION: restore refuses with 409 when the projection cache path is occupied',
-		res.status === 409 && conflictBody.code === 'restore-conflict',
-		`status ${res.status} ${JSON.stringify(conflictBody)}`)
-	check('restore conflict leaves existing projection cache untouched',
-		(await readFile(cachePath, 'utf8')) === '{"live":"do-not-overwrite"}')
-	check('restore conflict leaves trash entry and original session dir untouched',
-		existsSync(conflictEntry.entryDir) && !existsSync(join(HOME, 'sessions', PROJECT_DIR, CONF_ID)))
-	await rm(cachePath, { force: true })
-	res = await api({ action: 'restore', entryId: conflictEntry.entryId })
-	check('restore succeeds once the cache path is free',
-		res.status === 200 && existsSync(cachePath) && existsSync(join(HOME, 'sessions', PROJECT_DIR, CONF_ID)),
-		`status ${res.status}`)
 }
 
 await rm(root, { recursive: true, force: true })

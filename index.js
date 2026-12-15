@@ -17,7 +17,8 @@
  * @module dsh-session-studio
  */
 
-import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -34,23 +35,10 @@ const DELETE_ROUTE = '/api/dsh-session-studio.delete'
  */
 const API_ROUTE = '/api/dsh-session-studio.api'
 
-/**
- * The trash directory, a SIBLING of `sessions/`.
- *
- * It must not live inside `sessions/`: the persistence backend enumerates
- * sessions by walking `<sessions>/<project>/<session>/`, so anything parked
- * there is still a session as far as the catalog, the workspace registry's
- * header index, and this plugin's own `findSessionDirs` are concerned. Parking
- * the trash outside the tree is what makes a trashed session genuinely
- * invisible rather than merely relocated — the same lesson the archive bug
- * taught, one level down.
- */
-const TRASH_DIR_NAME = '.dsh-session-studio-trash'
-
 /** Where this plugin keeps its own state. Never inside a session log. */
 const STATE_DIR_NAME = '.dsh-session-studio'
 
-/** Maximum number of sessions accepted in a single `deleteMany` request. */
+/** Maximum number of sessions accepted in a single batch request. */
 const MAX_DELETE_MANY = 200
 
 /** Bounded I/O concurrency for filesystem scans and batch deletions. */
@@ -95,17 +83,245 @@ function isSqliteSnapshot(snapshot) {
 }
 
 /**
- * Build a 409 error refusing filesystem-only deletion on a SQLite-stored session.
+ * Build a 409 error refusing deletion when a SQLite session's store handle is unavailable.
  *
  * @param sessionId - the SQLite-backed session id.
  * @returns refusal error tagged with `sqlite-session`.
  */
 function sqliteSessionError(sessionId) {
 	const error = new Error(
-		`会话 ${sessionId} 保存在新版 DSH 的数据库存储中，当前无法按文件夹直接永久删除。请先使用归档功能，或等待插件适配数据库清理。`,
+		`会话 ${sessionId} 保存在新版 DSH 的数据库存储中，当前宿主未暴露数据库句柄，无法安全删除。请先使用归档功能。`,
 	)
 	error.code = 'sqlite-session'
 	return error
+}
+
+/**
+ * Locate the host's DSH 0.3.x SQLite persistence store when present.
+ *
+ * @param ctx - the plugin context.
+ * @returns `{ persist, sqlite }` when `sqlite.database()` is reachable, else undefined.
+ */
+function sqliteBackend(ctx) {
+	try {
+		const persist = ctx.get('sessionPersistence')
+		const sqlite = persist?.sqlite
+		if (typeof sqlite?.database === 'function') return { persist, sqlite }
+	} catch {
+		// Service absent or unavailable.
+	}
+	return undefined
+}
+
+/**
+ * Read approximate per-session payload byte sizes from DSH 0.3.x SQLite storage
+ * in a single read query (measuring each session's own head segment + cold archive
+ * so shared fork ancestors are not double-counted).
+ *
+ * @param ctx - the plugin context.
+ * @returns Map of `sessionId -> bytes`.
+ */
+async function readSqliteSessionSizes(ctx) {
+	const sizes = new Map()
+	const backend = sqliteBackend(ctx)
+	if (backend === undefined) return sizes
+	try {
+		if (typeof backend.sqlite.exists === 'function' && !(await backend.sqlite.exists())) return sizes
+		const db = await backend.sqlite.database()
+		const hasCold = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cold_segments'`).get() !== undefined
+		const sql = hasCold
+			? `SELECT s.session_id,
+				COALESCE((SELECT SUM(length(e.data)) FROM events e WHERE e.segment_id = s.head_segment_id), 0)
+				+ COALESCE((SELECT c.bytes FROM cold_segments c WHERE c.segment_id = s.head_segment_id), 0) AS bytes
+				FROM sessions s`
+			: `SELECT s.session_id,
+				COALESCE((SELECT SUM(length(e.data)) FROM events e WHERE e.segment_id = s.head_segment_id), 0) AS bytes
+				FROM sessions s`
+		for (const row of db.prepare(sql).all()) {
+			if (typeof row?.session_id === 'string' && Number.isFinite(Number(row.bytes))) {
+				sizes.set(row.session_id, Number(row.bytes))
+			}
+		}
+	} catch {
+		// Sizes are best-effort enrichment; never break listing.
+	}
+	return sizes
+}
+
+/**
+ * Permanently delete one or more DSH 0.3.x SQLite-stored sessions inside one
+ * fork-safe, trigger-preserving atomic transaction.
+ *
+ * How fork safety and schema integrity are guaranteed:
+ * 1. Awaits any settling writer handle and refuses pending creations.
+ * 2. Deletes ONLY the target rows from `sessions`.
+ * 3. Computes segments with ZERO surviving session references across `segment_paths`,
+ *    so ancestor segments shared with any forked sibling session stay 100% intact.
+ * 4. Inside the same `BEGIN IMMEDIATE ... COMMIT` transaction, reads the exact
+ *    existing SQL of `events_no_delete` / `paths_no_delete`, drops them, deletes
+ *    unreferenced rows from derived tables, `cold_segments`, `events`,
+ *    `segment_paths`, and `segments` (leaf-first to honor foreign keys), then
+ *    recreates the exact original triggers before committing.
+ * 5. After `COMMIT`, removes any unreferenced `.cold` archive files and the
+ *    `.segments/<sha256>.json` routing marker files + `publishedRoutes` entries.
+ *
+ * @param ctx - the plugin context.
+ * @param sessionIds - distinct SQLite session ids to destroy.
+ * @returns Map of `sessionId -> { removedRows, removedSegments, removedColdFiles }`.
+ */
+async function deleteSqliteSessions(ctx, sessionIds) {
+	const out = new Map()
+	if (!Array.isArray(sessionIds) || sessionIds.length === 0) return out
+	const backend = sqliteBackend(ctx)
+	if (backend === undefined) throw sqliteSessionError(sessionIds[0])
+	const { persist, sqlite } = backend
+
+	for (const id of sessionIds) {
+		if (sqlite.pendingCreates?.has?.(id)) {
+			const error = new Error('这个会话正在创建中，无法删除。请稍后再试。')
+			error.code = 'session-running'
+			throw error
+		}
+		const writer = sqlite.writers?.get?.(id)
+		if (writer !== undefined) {
+			if (writer.closeCompletion !== undefined) {
+				await writer.closeCompletion
+			} else {
+				const error = new Error('这个会话仍有活跃写入句柄，无法删除。请先停止它。')
+				error.code = 'session-running'
+				throw error
+			}
+		}
+	}
+
+	if (typeof sqlite.exists === 'function' && !(await sqlite.exists())) {
+		for (const id of sessionIds) out.set(id, { removedRows: 0, removedSegments: 0, removedColdFiles: 0 })
+		return out
+	}
+
+	const db = await sqlite.database()
+	const placeholders = sessionIds.map(() => '?').join(', ')
+	const coldArchivesToRemove = []
+	let deletedIds = []
+	let removedSegmentsCount = 0
+
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		const presentRows = db.prepare(`SELECT session_id FROM sessions WHERE session_id IN (${placeholders})`).all(...sessionIds)
+		deletedIds = presentRows.map((r) => r.session_id)
+
+		if (deletedIds.length > 0) {
+			const delPlaceholders = deletedIds.map(() => '?').join(', ')
+			db.prepare(`DELETE FROM sessions WHERE session_id IN (${delPlaceholders})`).run(...deletedIds)
+
+			// Find every segment no longer referenced by ANY surviving session's ancestry.
+			const orphanSegRows = db.prepare(`
+				SELECT s.segment_id
+				FROM segments s
+				WHERE NOT EXISTS (
+					SELECT 1
+					FROM sessions sess
+					JOIN segment_paths sp ON sp.segment_id = sess.head_segment_id
+					WHERE sp.member_id = s.segment_id
+				)
+			`).all()
+			const orphanSegIds = orphanSegRows.map((r) => Number(r.segment_id)).filter(Number.isFinite)
+
+			if (orphanSegIds.length > 0) {
+				const segPh = orphanSegIds.map(() => '?').join(', ')
+
+				// Save exact trigger DDL before temporarily dropping append-only triggers.
+				const triggers = db.prepare(
+					`SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN ('events_no_delete', 'paths_no_delete') AND sql IS NOT NULL`,
+				).all()
+
+				const hasCold = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cold_segments'`).get() !== undefined
+				if (hasCold) {
+					for (const row of db.prepare(`SELECT archive FROM cold_segments WHERE segment_id IN (${segPh})`).all(...orphanSegIds)) {
+						if (typeof row?.archive === 'string' && row.archive !== '') coldArchivesToRemove.push(row.archive)
+					}
+					db.prepare(`DELETE FROM cold_segments WHERE segment_id IN (${segPh})`).run(...orphanSegIds)
+				}
+
+				// Clean every derived table registered in `derivations` (e.g. `llm_calls`).
+				const hasDerivations = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'derivations'`).get() !== undefined
+				if (hasDerivations) {
+					for (const d of db.prepare(`SELECT name FROM derivations`).all()) {
+						const tbl = d?.name
+						if (typeof tbl !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tbl)) continue
+						const tblExists = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`).get(tbl) !== undefined
+						if (!tblExists) continue
+						db.prepare(`DELETE FROM "${tbl}" WHERE segment_id IN (${segPh})`).run(...orphanSegIds)
+					}
+				}
+
+				db.exec('DROP TRIGGER IF EXISTS events_no_delete')
+				db.exec('DROP TRIGGER IF EXISTS paths_no_delete')
+
+				db.prepare(`DELETE FROM events WHERE segment_id IN (${segPh})`).run(...orphanSegIds)
+				db.prepare(`DELETE FROM segment_paths WHERE segment_id IN (${segPh}) OR member_id IN (${segPh})`).run(...orphanSegIds, ...orphanSegIds)
+
+				// Delete segments leaf-first so `parent_id REFERENCES segments(segment_id)` always holds.
+				let remaining = orphanSegIds.slice()
+				while (remaining.length > 0) {
+					const remPh = remaining.map(() => '?').join(', ')
+					const leafRows = db.prepare(`
+						SELECT s.segment_id FROM segments s
+						WHERE s.segment_id IN (${remPh})
+						  AND NOT EXISTS (SELECT 1 FROM segments c WHERE c.parent_id = s.segment_id)
+					`).all(...remaining)
+					if (leafRows.length === 0) break
+					const leafIds = leafRows.map((r) => Number(r.segment_id))
+					const leafPh = leafIds.map(() => '?').join(', ')
+					db.prepare(`DELETE FROM segments WHERE segment_id IN (${leafPh})`).run(...leafIds)
+					removedSegmentsCount += leafIds.length
+					const leafSet = new Set(leafIds)
+					remaining = remaining.filter((id) => !leafSet.has(id))
+				}
+
+				for (const trig of triggers) db.exec(trig.sql)
+			}
+		}
+		db.exec('COMMIT')
+	} catch (error) {
+		try { db.exec('ROLLBACK') } catch {}
+		throw error
+	}
+
+	// Post-commit filesystem cleanup: cold archives + `.segments/<hash>.json` route markers.
+	let removedColdFiles = 0
+	if (coldArchivesToRemove.length > 0 && typeof sqlite.archiveDirectory === 'string') {
+		const archiveRoot = resolve(sqlite.archiveDirectory)
+		for (const rel of coldArchivesToRemove) {
+			const full = resolve(archiveRoot, rel)
+			if (full.startsWith(archiveRoot + '/') || full.startsWith(archiveRoot + '\\')) {
+				if (await removeIfPresent(full)) removedColdFiles++
+			}
+		}
+	}
+
+	const segDir = typeof persist.directory === 'string' ? resolve(persist.directory) : undefined
+	for (const id of sessionIds) {
+		persist.publishedRoutes?.delete?.(id)
+		if (segDir !== undefined) {
+			const marker = typeof persist.markerPath === 'function'
+				? resolve(persist.markerPath(id))
+				: resolve(segDir, `${createHash('sha256').update(id).digest('hex')}.json`)
+			if (marker.startsWith(segDir + '/') || marker.startsWith(segDir + '\\')) {
+				try { await removeIfPresent(marker) } catch {}
+			}
+		}
+	}
+
+	const deletedSet = new Set(deletedIds)
+	for (const id of sessionIds) {
+		out.set(id, {
+			removedRows: deletedSet.has(id) ? 1 : 0,
+			removedSegments: deletedSet.has(id) ? removedSegmentsCount : 0,
+			removedColdFiles: deletedSet.has(id) ? removedColdFiles : 0,
+		})
+	}
+	return out
 }
 
 /**
@@ -441,11 +657,6 @@ function rewindSnapshotDir(sessionId) {
 	return dir
 }
 
-/** The trash root: one directory per trashed session, holding its files. */
-function trashRoot() {
-	return join(dshHome(), TRASH_DIR_NAME)
-}
-
 /** This plugin's own state directory. */
 function stateDir() {
 	return join(dshHome(), STATE_DIR_NAME)
@@ -526,107 +737,8 @@ async function removeIfPresent(path) {
 }
 
 /**
- * Move one path, creating the destination's parent, with a copy fallback.
- *
- * `rename` is the whole point of the trash: it is atomic within a filesystem,
- * so a session is either at its original path or in the trash and never
- * half-way. It fails with `EXDEV` when the two paths are on different
- * filesystems, which a `DSH_HOME` on another mount would cause; falling back
- * to copy-then-remove keeps the operation working, and the copy happens before
- * the original is touched so a failure leaves the session intact.
- *
- * @param from - the existing path.
- * @param to - the destination path.
- * @returns whether anything was moved.
- */
-async function movePath(from, to) {
-	if (!(await exists(from))) return false
-	await mkdir(dirname(to), { recursive: true })
-	try {
-		await rename(from, to)
-		return true
-	} catch (error) {
-		if (error?.code !== 'EXDEV') throw error
-		await cp(from, to, { recursive: true, force: true })
-		await rm(from, { recursive: true, force: true, maxRetries: 3, retryDelay: 120 })
-		return true
-	}
-}
-
-/**
- * Read one trash entry's manifest.
- *
- * @param entryDir - the entry directory.
- * @returns the manifest, or undefined when it is missing or unreadable.
- */
-async function readTrashManifest(entryDir) {
-	try {
-		const raw = await readFile(join(entryDir, 'meta.json'), 'utf8')
-		const parsed = JSON.parse(raw)
-		return typeof parsed === 'object' && parsed !== null ? parsed : undefined
-	} catch {
-		return undefined
-	}
-}
-
-/**
- * List every trash entry, newest first.
- *
- * A directory without a readable manifest is still reported: it holds a moved
- * session's bytes, and hiding it would leave the user unable to see or reclaim
- * disk space. The manifest only supplies the display metadata.
- *
- * @returns the entries, newest first.
- */
-async function listTrashEntries() {
-	let names
-	try {
-		names = await readdir(trashRoot(), { withFileTypes: true })
-	} catch (error) {
-		if (error?.code === 'ENOENT') return []
-		throw error
-	}
-	const root = trashRoot()
-	const dirs = names.filter((dirent) => dirent.isDirectory() === true)
-	const limit = 16
-	const entries = new Array(dirs.length)
-	let cursor = 0
-	const workers = Array.from({ length: Math.min(limit, dirs.length) }, async () => {
-		while (cursor < dirs.length) {
-			const i = cursor++
-			const dirent = dirs[i]
-			const entryDir = join(root, dirent.name)
-			const [manifest, hasSessionDir, hasProjection] = await Promise.all([
-				readTrashManifest(entryDir),
-				exists(join(entryDir, 'session')),
-				exists(join(entryDir, 'projection.json')),
-			])
-			entries[i] = {
-				entryId: dirent.name,
-				entryDir,
-				sessionId: typeof manifest?.sessionId === 'string' ? manifest.sessionId : undefined,
-				title: typeof manifest?.title === 'string' ? manifest.title : '',
-				trashedAt: typeof manifest?.trashedAt === 'number' ? manifest.trashedAt : undefined,
-				sizeBytes: typeof manifest?.sizeBytes === 'number' ? manifest.sizeBytes : undefined,
-				origin: manifest?.origin,
-				parentSession: manifest?.parentSession,
-				hasSessionDir,
-				hasProjection,
-			}
-		}
-	})
-	await Promise.all(workers)
-	entries.sort((a, b) => String(b.entryId).localeCompare(String(a.entryId)))
-	return entries
-}
-
-/**
- * This plugin's own state file, holding annotations and settings.
- *
- * Deliberately a file of its own rather than the session log or the workspace
- * registry: tags, notes and priorities are UI state, and writing them into a
- * session log would put them in front of the model on the next turn, changing
- * what the conversation means.
+ * This plugin's own state file, holding user preferences (e.g. sidebar workspace
+ * auto-ordering toggle). Never stored inside a session log.
  *
  * @returns the absolute state file path.
  */
@@ -636,13 +748,13 @@ function statePath() {
 
 /** The state shape when nothing has been stored yet. */
 function emptyState() {
-	return { version: 1, settings: { autoCleanDays: 0 }, annotations: {} }
+	return { version: 2, settings: { workspaceAutoOrder: true } }
 }
 
 /**
- * Read this plugin's state, tolerating absence and corruption.
+ * Read this plugin's state, tolerating absence, legacy v1 files, and corruption.
  *
- * @returns the state, normalized so callers can index it without guards.
+ * @returns the normalized state object.
  */
 async function readState() {
 	const path = statePath()
@@ -657,9 +769,8 @@ async function readState() {
 	if (cache !== undefined && cache.path === path
 		&& st?.mtimeMs !== undefined && cache.mtimeMs === st.mtimeMs && cache.size === st.size) {
 		return {
-			version: 1,
+			version: 2,
 			settings: { ...cache.state.settings },
-			annotations: structuredClone(cache.state.annotations),
 		}
 	}
 	let parsed
@@ -671,15 +782,10 @@ async function readState() {
 	const base = emptyState()
 	if (typeof parsed !== 'object' || parsed === null) return base
 	const normalized = {
-		version: 1,
+		version: 2,
 		settings: {
-			autoCleanDays: Number.isFinite(parsed?.settings?.autoCleanDays)
-				? Math.max(0, Math.trunc(parsed.settings.autoCleanDays))
-				: 0,
+			workspaceAutoOrder: parsed?.settings?.workspaceAutoOrder !== false,
 		},
-		annotations: typeof parsed.annotations === 'object' && parsed.annotations !== null
-			? parsed.annotations
-			: {},
 	}
 	if (st?.mtimeMs !== undefined && st?.size !== undefined) {
 		globalThis[cacheKey] = {
@@ -687,9 +793,8 @@ async function readState() {
 			mtimeMs: st.mtimeMs,
 			size: st.size,
 			state: {
-				version: 1,
+				version: 2,
 				settings: { ...normalized.settings },
-				annotations: structuredClone(normalized.annotations),
 			},
 		}
 	}
@@ -698,9 +803,6 @@ async function readState() {
 
 /**
  * Write this plugin's state atomically.
- *
- * A partial write here would lose every annotation at once, so the bytes go to
- * a temporary sibling first and the rename publishes them.
  *
  * @param state - the state to persist.
  */
@@ -718,29 +820,12 @@ async function writeState(state) {
 			mtimeMs: st.mtimeMs,
 			size: st.size,
 			state: {
-				version: 1,
+				version: 2,
 				settings: { ...state.settings },
-				annotations: structuredClone(state.annotations),
 			},
 		}
 	} catch {
 		delete globalThis[cacheKey]
-	}
-}
-
-/**
- * The annotation record for one session, defaulted.
- *
- * @param state - the plugin state.
- * @param sessionId - the session.
- * @returns the normalized annotation.
- */
-function annotationFor(state, sessionId) {
-	const raw = state.annotations?.[sessionId]
-	return {
-		tags: Array.isArray(raw?.tags) ? raw.tags.filter((t) => typeof t === 'string') : [],
-		note: typeof raw?.note === 'string' ? raw.note : '',
-		priority: Number.isFinite(raw?.priority) ? raw.priority : 0,
 	}
 }
 
@@ -781,8 +866,11 @@ async function destroySession(ctx, sessionId) {
 		exists(snapshotDir),
 	])
 
-	// DSH 0.3.x SQLite guard: if there is no JSONL directory on disk, verify the
-	// session is not stored in SQLite before evicting or treating it as already gone.
+	// DSH 0.3.x SQLite detection: when no JSONL directory exists on disk, check
+	// whether this session lives inside SQLite storage. If the live SQLite store
+	// handle is exposed, delete it atomically after eviction; otherwise refuse
+	// cleanly with 409 `sqlite-session`.
+	let isSqlite = false
 	if (dirs.length === 0) {
 		let snap = index?.home === dshHome() ? index.snapshotById?.get?.(sessionId) : undefined
 		if (snap === undefined) {
@@ -794,11 +882,14 @@ async function destroySession(ctx, sessionId) {
 		}
 		if (snap !== undefined && snap !== null
 			&& (snap.location?.kind === 'sqlite' || (typeof snap.eventCount === 'number' && snap.location === undefined))) {
-			const error = new Error(
-				`会话 ${sessionId} 保存在新版 DSH 的数据库存储中，当前无法按文件夹直接永久删除。请先使用归档功能，或等待插件适配数据库清理。`,
-			)
-			error.code = 'sqlite-session'
-			throw error
+			isSqlite = true
+			if (typeof ctx.get('sessionPersistence')?.sqlite?.database !== 'function') {
+				const error = new Error(
+					`会话 ${sessionId} 保存在新版 DSH 的数据库存储中，当前宿主未暴露数据库句柄，无法安全删除。请先使用归档功能。`,
+				)
+				error.code = 'sqlite-session'
+				throw error
+			}
 		}
 	}
 
@@ -828,7 +919,7 @@ async function destroySession(ctx, sessionId) {
 	// leaving a live-looking row for a session whose bytes are gone.
 	const eviction = await evictFromLiveStore(ctx, sessionId)
 
-	if (dirs.length === 0 && cacheExisted === false && snapshotExisted === false) {
+	if (!isSqlite && dirs.length === 0 && cacheExisted === false && snapshotExisted === false) {
 		let revivedDirs = 0
 		let revivedCache = false
 		if (eviction.evicted === true) {
@@ -862,7 +953,7 @@ async function destroySession(ctx, sessionId) {
 		index?.remove?.(sessionId)
 		const announced = announceRemoval(ctx, sessionId)
 		return {
-			sessionId, removedDirs: 0, removedCache: revivedCache,
+			sessionId, removedDirs: 0, removedSqlite: false, removedCache: revivedCache,
 			removedSnapshots, evicted: eviction.evicted, eviction: eviction.reason,
 			released, announced, wasLive, alreadyGone: true,
 			revived: revivedDirs > 0 || revivedCache, revivedDirs, revivedCache,
@@ -870,11 +961,17 @@ async function destroySession(ctx, sessionId) {
 	}
 
 	let removedDirs = 0
+	let removedSqlite = false
 	let removedCache = false
 	let removedSnapshots = false
 	let revivedDirs = 0
 	let revivedCache = false
 	let released = []
+
+	if (isSqlite && typeof deleteSqliteSessions === 'function') {
+		const sqRes = (await deleteSqliteSessions(ctx, [sessionId])).get(sessionId)
+		removedSqlite = (sqRes?.removedRows ?? 0) > 0
+	}
 
 	if (hasProjBarrier) {
 		// Deterministic FIFO path: overlap directory removal, snapshot removal,
@@ -931,96 +1028,11 @@ async function destroySession(ctx, sessionId) {
 	const announced = announceRemoval(ctx, sessionId)
 
 	return {
-		sessionId, removedDirs, removedCache, removedSnapshots,
+		sessionId, removedDirs, removedSqlite, removedCache, removedSnapshots,
 		evicted: eviction.evicted, eviction: eviction.reason, flushed: eviction.flushed === true,
 		released, announced, wasLive, alreadyGone: false,
 		revived: revivedDirs > 0 || revivedCache, revivedDirs, revivedCache,
 	}
-}
-
-/**
- * Restore one trashed session to where it came from.
- *
- * The directory goes back to the exact path recorded at trash time. Restoring
- * to a re-derived path instead would depend on the project key, which the
- * backend does not expose and which a renamed project would change — the
- * recorded path is the only ground truth.
- *
- * @param ctx - the plugin context.
- * @param entryDir - the trash entry directory.
- * @returns a description of what was restored.
- */
-async function restoreTrashEntry(ctx, entryDir) {
-	const manifest = await readTrashManifest(entryDir)
-	const sessionId = typeof manifest?.sessionId === 'string' ? manifest.sessionId : undefined
-	const originalDir = typeof manifest?.originalDir === 'string' ? manifest.originalDir : undefined
-	if (originalDir === undefined) {
-		const error = new Error('这条回收站记录缺少原始路径，无法恢复。')
-		error.code = 'trash-unreadable'
-		throw error
-	}
-	if (await exists(originalDir)) {
-		// Restoring over a live directory would merge two sessions' logs. The
-		// only honest answer is to refuse and say why.
-		const error = new Error('原路径上已经有同名会话目录，无法恢复。')
-		error.code = 'restore-conflict'
-		throw error
-	}
-	const hasCachedProjection = typeof manifest.originalCachePath === 'string'
-		&& await exists(join(entryDir, 'projection.json'))
-	if (hasCachedProjection && await exists(manifest.originalCachePath)) {
-		// Check BEFORE moving the session directory so a conflict leaves both
-		// the live cache and the trash entry completely intact.
-		const error = new Error('原路径上已经有同名投影缓存，无法恢复。')
-		error.code = 'restore-conflict'
-		throw error
-	}
-
-	const movedBack = await movePath(join(entryDir, 'session'), originalDir)
-	let cacheRestored = false
-	if (hasCachedProjection) {
-		cacheRestored = await movePath(join(entryDir, 'projection.json'), manifest.originalCachePath)
-	}
-
-	// The registry's header index is rebuilt from `sessionPersistence.list()` at
-	// startup only, and a restored session is not in it, so the workspace
-	// membership has to be re-established explicitly. `attachSession` validates
-	// the header's `cwd` against the workspace path and is the supported way in.
-	let reattached = []
-	if (typeof manifest.cwd === 'string') {
-		const registry = ctx.get('workspaceRegistry')
-		reattached = await reattachToWorkspace(registry, sessionId, manifest.cwd)
-	}
-
-	await rm(entryDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
-	ctx?.[CORPUS_INDEX_KEY]?.reset?.()
-	return { sessionId, restoredDir: originalDir, movedBack, cacheRestored, reattached }
-}
-
-/**
- * Re-attach a restored session to the workspace whose path matches its cwd.
- *
- * @param registry - the workspace registry, if any.
- * @param sessionId - the restored session.
- * @param cwd - the session's own working directory.
- * @returns the workspace titles that accepted the session.
- */
-async function reattachToWorkspace(registry, sessionId, cwd) {
-	if (registry === undefined || registry === null) return []
-	const attached = []
-	for (const workspace of registry.list?.() ?? []) {
-		const path = workspace?.record?.path ?? workspace?.path
-		if (typeof path !== 'string' || path !== cwd) continue
-		if (typeof workspace.attachSession !== 'function') continue
-		try {
-			await workspace.attachSession(sessionId)
-			attached.push(path)
-		} catch {
-			// The header may carry no cwd, or the path may no longer resolve:
-			// the session is still restored, it just has no workspace group.
-		}
-	}
-	return attached
 }
 
 /**
@@ -1532,14 +1544,14 @@ async function purgeSession(ctx, sessionId) {
 	}))
 
 	// Phase 2: destroy idle children concurrently (using batch FIFO projcache delete
-	// when available, or sharing a single reap window on fallback hosts).
+	// + SQLite batch transaction when available, or sharing one reap window on legacy hosts).
 	const idleChildren = childStates.filter((s) => !s.running && s.error === undefined).map((s) => s.child)
 	const outcomesById = new Map()
 	if (idleChildren.length === 1) {
 		const only = idleChildren[0]
 		try {
 			const childResult = await destroySession(ctx, only)
-			outcomesById.set(only, { sessionId: only, removed: true, removedDirs: childResult.removedDirs })
+			outcomesById.set(only, { sessionId: only, removed: true, removedDirs: childResult.removedDirs, removedSqlite: childResult.removedSqlite === true })
 		} catch (error) {
 			outcomesById.set(only, { sessionId: only, removed: false, reason: String(error?.message ?? error) })
 		}
@@ -1555,99 +1567,123 @@ async function purgeSession(ctx, sessionId) {
 				if (typeof fromDom?.deleteMany === 'function') projTable = fromDom
 			} catch {}
 		}
-		if (projTable !== undefined) {
-			// Phased batch destroy: evict all live children, remove dirs/snapshots
-			// concurrently, and clear all caches in ONE FIFO `deleteMany` call!
-			const prepared = await Promise.all(idleChildren.map(async (cid) => {
-				const knownDir = index?.home === dshHome() ? index.dirById?.get?.(encodeSegment(cid)) ?? index.dirById?.get?.(cid) : undefined
-				let dirs
-				if (typeof knownDir === 'string') {
-					try {
-						dirs = (await stat(knownDir)).isDirectory() ? [knownDir] : await findSessionDirs(cid)
-					} catch {
-						dirs = await findSessionDirs(cid)
-					}
-				} else {
+		const prepared = await Promise.all(idleChildren.map(async (cid) => {
+			const knownDir = index?.home === dshHome() ? index.dirById?.get?.(encodeSegment(cid)) ?? index.dirById?.get?.(cid) : undefined
+			let dirs
+			if (typeof knownDir === 'string') {
+				try {
+					dirs = (await stat(knownDir)).isDirectory() ? [knownDir] : await findSessionDirs(cid)
+				} catch {
 					dirs = await findSessionDirs(cid)
 				}
-				return { cid, dirs }
-			}))
-			const evictions = await Promise.all(prepared.map((p) => evictFromLiveStore(ctx, p.cid)))
-			const [rmOutcomes] = await Promise.all([
-				Promise.all(prepared.map(async (p, idx) => {
+			} else {
+				dirs = await findSessionDirs(cid)
+			}
+			let isSqlite = false
+			if (dirs.length === 0) {
+				let snap = index?.home === dshHome() ? index.snapshotById?.get?.(cid) : undefined
+				if (snap === undefined) {
+					try { snap = await ctx.get('sessionPersistence')?.stat?.(cid) } catch { snap = undefined }
+				}
+				if (snap !== undefined && snap !== null
+					&& (snap.location?.kind === 'sqlite' || (typeof snap.eventCount === 'number' && snap.location === undefined))) {
+					isSqlite = true
+				}
+			}
+			return { cid, dirs, isSqlite, cachePath: projectionCachePath(cid), snapshotDir: rewindSnapshotDir(cid) }
+		}))
+		const hasSqliteHandle = typeof ctx.get('sessionPersistence')?.sqlite?.database === 'function'
+		const validPrepared = []
+		for (const p of prepared) {
+			if (p.isSqlite && !hasSqliteHandle) {
+				outcomesById.set(p.cid, { sessionId: p.cid, removed: false, reason: `会话 ${p.cid} 保存在新版数据库中，当前宿主未暴露数据库句柄。` })
+			} else {
+				validPrepared.push(p)
+			}
+		}
+		if (validPrepared.length > 0) {
+			const evictions = await Promise.all(validPrepared.map((p) => evictFromLiveStore(ctx, p.cid)))
+			const sqliteIds = validPrepared.filter((p) => p.isSqlite).map((p) => p.cid)
+			let sqliteOut = new Map()
+			if (sqliteIds.length > 0 && typeof deleteSqliteSessions === 'function') {
+				try {
+					sqliteOut = await deleteSqliteSessions(ctx, sqliteIds)
+				} catch (error) {
+					for (const sid of sqliteIds) sqliteOut.set(sid, { error })
+				}
+			}
+			if (projTable !== undefined) {
+				const [rmOutcomes] = await Promise.all([
+					Promise.all(validPrepared.map(async (p, idx) => {
+						const sq = sqliteOut.get(p.cid)
+						if (sq?.error !== undefined) return { cid: p.cid, error: sq.error }
+						try {
+							const [dirRes] = await Promise.all([
+								Promise.all(p.dirs.map((d) => removeIfPresent(d))),
+								removeIfPresent(p.snapshotDir),
+								releaseRegistryReferences(ctx, p.cid),
+							])
+							let removedDirs = 0
+							for (const ok of dirRes) if (ok) removedDirs++
+							return { cid: p.cid, dirs: p.dirs, evicted: evictions[idx].evicted, removedDirs, removedSqlite: (sq?.removedRows ?? 0) > 0 }
+						} catch (error) {
+							return { cid: p.cid, error }
+						}
+					})),
+					projTable.deleteMany(validPrepared.map((p) => p.cid)).catch(() => 0),
+				])
+				await Promise.all(rmOutcomes.map(async (o) => {
+					if (o.error !== undefined) {
+						outcomesById.set(o.cid, { sessionId: o.cid, removed: false, reason: String(o.error?.message ?? o.error) })
+						return
+					}
+					await removeIfPresent(projectionCachePath(o.cid))
+					if (o.evicted === true && o.dirs.length > 0) {
+						await Promise.all(o.dirs.map((d) => removeIfPresent(d)))
+					}
+					index?.remove?.(o.cid)
+					announceRemoval(ctx, o.cid)
+					outcomesById.set(o.cid, { sessionId: o.cid, removed: true, removedDirs: o.removedDirs, removedSqlite: o.removedSqlite })
+				}))
+			} else {
+				const rmOutcomes = await Promise.all(validPrepared.map(async (p, idx) => {
+					const sq = sqliteOut.get(p.cid)
+					if (sq?.error !== undefined) return { cid: p.cid, error: sq.error }
 					try {
 						const [dirRes] = await Promise.all([
 							Promise.all(p.dirs.map((d) => removeIfPresent(d))),
-							removeIfPresent(rewindSnapshotDir(p.cid)),
-							releaseRegistryReferences(ctx, p.cid),
+							removeIfPresent(p.cachePath),
+							removeIfPresent(p.snapshotDir),
 						])
 						let removedDirs = 0
 						for (const ok of dirRes) if (ok) removedDirs++
-						return { cid: p.cid, dirs: p.dirs, evicted: evictions[idx].evicted, removedDirs }
+						return { ...p, evicted: evictions[idx].evicted, removedDirs, removedSqlite: (sq?.removedRows ?? 0) > 0 }
 					} catch (error) {
-						return { cid: p.cid, error }
+						return { ...p, error }
 					}
-				})),
-				projTable.deleteMany(idleChildren).catch(() => 0),
-			])
-			await Promise.all(rmOutcomes.map(async (o) => {
-				if (o.error !== undefined) {
-					outcomesById.set(o.cid, { sessionId: o.cid, removed: false, reason: String(o.error?.message ?? o.error) })
-					return
+				}))
+				const anyEvicted = rmOutcomes.some((o) => o.error === undefined && o.evicted === true)
+				if (anyEvicted) {
+					await sleep(reapWindowMs())
+					await Promise.all(rmOutcomes.filter((o) => o.error === undefined && o.evicted === true).map(async (o) => {
+						const targets = o.dirs.length > 0 ? o.dirs : await findSessionDirs(o.cid)
+						await Promise.all([
+							...targets.map((d) => removeIfPresent(d)),
+							removeIfPresent(o.cachePath),
+						])
+					}))
 				}
-				await removeIfPresent(projectionCachePath(o.cid))
-				if (o.evicted === true && o.dirs.length > 0) {
-					await Promise.all(o.dirs.map((d) => removeIfPresent(d)))
-				}
-				index?.remove?.(o.cid)
-				announceRemoval(ctx, o.cid)
-				outcomesById.set(o.cid, { sessionId: o.cid, removed: true, removedDirs: o.removedDirs })
-			}))
-		} else {
-			// Fallback without `projTable.deleteMany`: destroy concurrently, sharing
-			// a single reap wait instead of paying N * 300 ms serially.
-			const prepared = await Promise.all(idleChildren.map(async (cid) => ({
-				cid,
-				dirs: await findSessionDirs(cid),
-				cachePath: projectionCachePath(cid),
-				snapshotDir: rewindSnapshotDir(cid),
-			})))
-			const evictions = await Promise.all(prepared.map((p) => evictFromLiveStore(ctx, p.cid)))
-			const rmOutcomes = await Promise.all(prepared.map(async (p, idx) => {
-				try {
-					const [dirRes] = await Promise.all([
-						Promise.all(p.dirs.map((d) => removeIfPresent(d))),
-						removeIfPresent(p.cachePath),
-						removeIfPresent(p.snapshotDir),
-					])
-					let removedDirs = 0
-					for (const ok of dirRes) if (ok) removedDirs++
-					return { ...p, evicted: evictions[idx].evicted, removedDirs }
-				} catch (error) {
-					return { ...p, error }
-				}
-			}))
-			const anyEvicted = rmOutcomes.some((o) => o.error === undefined && o.evicted === true)
-			if (anyEvicted) {
-				await sleep(reapWindowMs())
-				await Promise.all(rmOutcomes.filter((o) => o.error === undefined && o.evicted === true).map(async (o) => {
-					const targets = o.dirs.length > 0 ? o.dirs : await findSessionDirs(o.cid)
-					await Promise.all([
-						...targets.map((d) => removeIfPresent(d)),
-						removeIfPresent(o.cachePath),
-					])
+				await Promise.all(rmOutcomes.map(async (o) => {
+					if (o.error !== undefined) {
+						outcomesById.set(o.cid, { sessionId: o.cid, removed: false, reason: String(o.error?.message ?? o.error) })
+						return
+					}
+					await releaseRegistryReferences(ctx, o.cid)
+					index?.remove?.(o.cid)
+					announceRemoval(ctx, o.cid)
+					outcomesById.set(o.cid, { sessionId: o.cid, removed: true, removedDirs: o.removedDirs, removedSqlite: o.removedSqlite })
 				}))
 			}
-			await Promise.all(rmOutcomes.map(async (o) => {
-				if (o.error !== undefined) {
-					outcomesById.set(o.cid, { sessionId: o.cid, removed: false, reason: String(o.error?.message ?? o.error) })
-					return
-				}
-				await releaseRegistryReferences(ctx, o.cid)
-				index?.remove?.(o.cid)
-				announceRemoval(ctx, o.cid)
-				outcomesById.set(o.cid, { sessionId: o.cid, removed: true, removedDirs: o.removedDirs })
-			}))
 		}
 	}
 
@@ -1658,46 +1694,6 @@ async function purgeSession(ctx, sessionId) {
 	})
 
 	return { ...result, cascaded }
-}
-
-/**
- * Delete one trash entry permanently.
- *
- * @param entryDir - the trash entry directory.
- * @returns whether anything was removed.
- */
-async function purgeTrashEntry(entryDir) {
-	// The entry must live directly under the trash root: a crafted `entryId`
-	// must not be able to name a directory anywhere else.
-	const root = trashRoot()
-	if (!entryDir.startsWith(root + '/') && !entryDir.startsWith(root + '\\')) {
-		const error = new Error('回收站记录路径不合法。')
-		error.code = 'bad-request'
-		throw error
-	}
-	return removeIfPresent(entryDir)
-}
-
-/**
- * Apply the retention setting, permanently deleting entries past their age.
- *
- * @param ctx - the plugin context.
- * @param days - the retention window; 0 or less disables it.
- * @returns the entries that were purged.
- */
-async function cleanTrash(ctx, days) {
-	if (!Number.isFinite(days) || days <= 0) return []
-	const cutoff = Date.now() - days * 24 * 60 * 60 * 1000
-	const expired = (await listTrashEntries()).filter((entry) => typeof entry.trashedAt === 'number' && entry.trashedAt < cutoff)
-	const flags = await mapLimited(expired, IO_CONCURRENCY, async (entry) => {
-		try {
-			return (await purgeTrashEntry(entry.entryDir)) === true
-		} catch {
-			// A locked or already-removed entry: leave it for the next pass.
-			return false
-		}
-	})
-	return expired.filter((_, i) => flags[i]).map((e) => e.entryId)
 }
 
 /**
@@ -1733,13 +1729,13 @@ async function readSessionId(request) {
  */
 function failureOf(error) {
 	const code = typeof error?.code === 'string' ? error.code : 'purge-failed'
-	// 409 for both refusals: the request was well-formed, but the session is in
-	// a state that forbids deletion (running work, or subagent origin).
+	// 409 for refusals: the request was well-formed, but the session state forbids
+	// the operation (running work, subagent origin, or unavailable SQLite handle).
 	const status = code === 'bad-request'
 		? 400
-		: code === 'session-running' || code === 'subagent-session' || code === 'restore-conflict' || code === 'sqlite-session'
+		: code === 'session-running' || code === 'subagent-session' || code === 'sqlite-session'
 			? 409
-			: code === 'session-not-found' || code === 'trash-unreadable' ? 404 : 500
+			: code === 'session-not-found' ? 404 : 500
 	return {
 		status,
 		body: {
@@ -1822,12 +1818,35 @@ export function apply(ctx) {
 async function runAction(ctx, action, body) {
 	switch (action) {
 		case 'list': {
-			const [sessions, state, trash] = await Promise.all([
+			const [sessions, state, workspaces, snapScan] = await Promise.all([
 				listSessionsForUi(ctx, { refreshSizes: body?.refresh === true }),
 				readState(),
-				listTrashEntries(),
+				inspectWorkspaces(ctx),
+				scanRewindSnapshots(),
 			])
-			return { sessions, annotations: state.annotations, settings: state.settings, trash }
+			const storedSet = new Set(sessions.map((s) => s.sessionId))
+			for (const row of sessions) {
+				row.snapshotBytes = snapScan.bytesBySession.get(row.sessionId) ?? 0
+			}
+			let orphanSnapBytes = 0
+			const orphanSnapIds = []
+			for (const [sid, bytes] of snapScan.bytesBySession) {
+				if (!storedSet.has(sid)) {
+					orphanSnapIds.push(sid)
+					orphanSnapBytes += bytes
+				}
+			}
+			return {
+				sessions,
+				settings: state.settings,
+				workspaces,
+				rewindSnapshots: {
+					totalBytes: snapScan.totalBytes,
+					sessionCount: snapScan.bytesBySession.size,
+					orphanCount: orphanSnapIds.length,
+					orphanBytes: orphanSnapBytes,
+				},
+			}
 		}
 		case 'delete': {
 			if (!isSessionId(body?.sessionId)) throw badRequest('请求缺少合法的 sessionId。')
@@ -1841,38 +1860,17 @@ async function runAction(ctx, action, body) {
 			}
 			return deleteMany(ctx, ids)
 		}
-		case 'restore': {
-			return restoreTrashEntry(ctx, trashEntryFor(body?.entryId))
-		}
-		case 'purgeTrash': {
-			return { removed: await purgeTrashEntry(trashEntryFor(body?.entryId)) }
-		}
-		case 'emptyTrash': {
-			const entries = await listTrashEntries()
-			const flags = await mapLimited(entries, IO_CONCURRENCY, (entry) => purgeTrashEntry(entry.entryDir))
-			return { purged: entries.filter((_, i) => flags[i]).map((e) => e.entryId) }
-		}
-		case 'annotate': {
-			if (!isSessionId(body?.sessionId)) throw badRequest('请求缺少合法的 sessionId。')
-			return annotate(ctx, body.sessionId, body)
-		}
 		case 'settings': {
-			if (body?.autoCleanDays !== undefined) {
-				const days = Number(body.autoCleanDays)
-				if (!Number.isFinite(days) || days < 0) throw badRequest('autoCleanDays 必须是非负数字。')
+			if (typeof body?.workspaceAutoOrder === 'boolean') {
 				return withStateLock(async () => {
 					const state = await readState()
-					state.settings.autoCleanDays = Math.trunc(days)
+					state.settings.workspaceAutoOrder = body.workspaceAutoOrder
 					await writeState(state)
 					return { settings: state.settings }
 				})
 			}
 			const state = await readState()
 			return { settings: state.settings }
-		}
-		case 'cleanTrash': {
-			const state = await readState()
-			return { purged: await cleanTrash(ctx, state.settings.autoCleanDays) }
 		}
 		case 'listOrphans': {
 			const orphans = await listOrphanedSubagents(ctx)
@@ -1895,6 +1893,41 @@ async function runAction(ctx, action, body) {
 				return { dryRun: true, count: orphans.length, orphans: orphans.map((h) => h.id) }
 			}
 			return sweepOrphans(ctx)
+		}
+		case 'cleanSnapshots': {
+			const ids = Array.isArray(body?.sessionIds) ? body.sessionIds.filter(isSessionId) : undefined
+			if (ids !== undefined) {
+				if (ids.length === 0) throw badRequest('请求缺少合法的 sessionIds。')
+				if (ids.length > MAX_DELETE_MANY) {
+					throw badRequest(`单次最多清理 ${MAX_DELETE_MANY} 个会话的回退快照。`)
+				}
+				return cleanSnapshots(ctx, { sessionIds: ids })
+			}
+			return cleanSnapshots(ctx, { all: true })
+		}
+		case 'exportSessions': {
+			const ids = Array.isArray(body?.sessionIds) ? body.sessionIds.filter(isSessionId) : []
+			if (ids.length === 0) throw badRequest('请求缺少合法的 sessionIds。')
+			if (ids.length > MAX_DELETE_MANY) {
+				throw badRequest(`单次最多导出 ${MAX_DELETE_MANY} 个会话。`)
+			}
+			const mode = body?.mode === 'full' ? 'full' : 'qa'
+			const titles = typeof body?.titles === 'object' && body.titles !== null ? body.titles : {}
+			return exportSessions(ctx, ids, { mode, titles })
+		}
+		case 'batchArchive': {
+			const ids = Array.isArray(body?.sessionIds) ? body.sessionIds.filter(isSessionId) : []
+			if (ids.length === 0) throw badRequest('请求缺少合法的 sessionIds。')
+			if (ids.length > MAX_DELETE_MANY) {
+				throw badRequest(`单次最多操作 ${MAX_DELETE_MANY} 个会话。`)
+			}
+			if (typeof body?.archived !== 'boolean') throw badRequest('请求缺少布尔字段 archived。')
+			return batchArchive(ctx, ids, body.archived)
+		}
+		case 'deleteWorkspace': {
+			const wid = body?.workspaceId
+			if (typeof wid !== 'string' || wid.trim() === '') throw badRequest('请求缺少合法的 workspaceId。')
+			return removeWorkspace(ctx, wid)
 		}
 		default: {
 			throw badRequest(`未知的 action：${action}`)
@@ -1927,28 +1960,6 @@ async function readBody(request) {
 	} catch {
 		throw badRequest('请求体不是合法的 JSON。')
 	}
-}
-
-/**
- * Resolve a trash entry id to its directory, refusing anything outside the root.
- *
- * `isSessionId` alone is not enough: its character class accepts dots, so `'..'`
- * and `'.'` pass it and then collapse when joined onto the trash root, landing on
- * `<DSH_HOME>` itself. The containment check is what actually keeps a crafted id
- * inside the trash, and it must run here rather than only at the delete site —
- * restore resolves ids through this same door.
- *
- * @param entryId - the untrusted entry id.
- * @returns the absolute entry directory.
- */
-function trashEntryFor(entryId) {
-	if (!isSessionId(entryId)) throw badRequest('请求缺少合法的 entryId。')
-	const root = trashRoot()
-	const entryDir = join(root, entryId)
-	if (!entryDir.startsWith(root + '/') && !entryDir.startsWith(root + '\\')) {
-		throw badRequest('回收站记录路径不合法。')
-	}
-	return entryDir
 }
 
 /**
@@ -2048,6 +2059,10 @@ async function listSessionsForUi(ctx, { refreshSizes = false } = {}) {
 		})
 	}
 
+	const hasAnySqlite = snapshots.some(isSqliteSnapshot)
+	const sqliteSizes = hasAnySqlite ? await readSqliteSessionSizes(ctx) : new Map()
+	const sqliteAvailable = sqliteBackend(ctx) !== undefined
+
 	const headersById = new Map()
 	for (const snapshot of snapshots) {
 		const header = snapshot?.header ?? snapshot
@@ -2058,15 +2073,20 @@ async function listSessionsForUi(ctx, { refreshSizes = false } = {}) {
 		const header = snapshot?.header ?? snapshot
 		if (typeof header?.id !== 'string') continue
 		const parent = typeof header.parentSession === 'string' ? header.parentSession : undefined
+		const sqlite = isSqliteSnapshot(snapshot)
+		const sizeBytes = sqlite
+			? (sqliteSizes.has(header.id) ? sqliteSizes.get(header.id) : (Number.isFinite(snapshot?.sizeBytes) ? snapshot.sizeBytes : undefined))
+			: (Number.isFinite(snapshot?.sizeBytes) ? snapshot.sizeBytes : undefined)
 		rows.push({
 			sessionId: header.id,
 			cwd: typeof header.cwd === 'string' ? header.cwd : undefined,
 			origin: header.origin,
 			parentSession: parent,
 			createdAt: header.createdAt,
-			sizeBytes: Number.isFinite(snapshot?.sizeBytes) ? snapshot.sizeBytes : undefined,
+			sizeBytes,
 			live: isLive(ctx, header.id),
-			storageKind: isSqliteSnapshot(snapshot) ? 'sqlite' : 'jsonl',
+			storageKind: sqlite ? 'sqlite' : 'jsonl',
+			deletable: !sqlite || sqliteAvailable,
 			// An orphan is a subagent whose root ancestor is no longer stored anywhere:
 			// exactly the residue a parent delete used to leave behind.
 			orphan: isOrphanSubagent(header, headersById),
@@ -2151,7 +2171,9 @@ async function destroyBatch(ctx, ids) {
 	const projTable = projectionCacheTable(ctx)
 	const hasBatchProjBarrier = typeof projTable?.deleteMany === 'function'
 
-	// Phase 1: locate dirs, verify SQLite guard, probe cache/snapshot existence.
+	const hasSqliteHandle = sqliteBackend(ctx) !== undefined
+
+	// Phase 1: locate dirs, detect SQLite sessions, probe cache/snapshot existence.
 	const prepared = await mapLimited(ids, IO_CONCURRENCY, async (sessionId) => {
 		try {
 			const knownDir = index?.home === dshHome()
@@ -2172,17 +2194,21 @@ async function destroyBatch(ctx, ids) {
 				exists(cachePath),
 				exists(snapshotDir),
 			])
+			let isSqlite = false
 			if (dirs.length === 0) {
 				let snap = index?.home === dshHome() ? index.snapshotById?.get?.(sessionId) : undefined
 				if (snap === undefined) {
 					try { snap = await ctx.get('sessionPersistence')?.stat?.(sessionId) } catch { snap = undefined }
 				}
-				if (isSqliteSnapshot(snap)) return { sessionId, error: sqliteSessionError(sessionId) }
+				if (isSqliteSnapshot(snap)) {
+					if (!hasSqliteHandle) return { sessionId, error: sqliteSessionError(sessionId) }
+					isSqlite = true
+				}
 			}
 			return {
-				sessionId, dirs, cachePath, snapshotDir, cacheExisted, snapshotExisted,
+				sessionId, dirs, isSqlite, cachePath, snapshotDir, cacheExisted, snapshotExisted,
 				wasLive: isLive(ctx, sessionId),
-				alreadyGone: dirs.length === 0 && !cacheExisted && !snapshotExisted,
+				alreadyGone: !isSqlite && dirs.length === 0 && !cacheExisted && !snapshotExisted,
 			}
 		} catch (error) {
 			return { sessionId, error }
@@ -2197,13 +2223,26 @@ async function destroyBatch(ctx, ids) {
 	const evictions = await mapLimited(valid, IO_CONCURRENCY, (p) => evictFromLiveStore(ctx, p.sessionId))
 	for (let i = 0; i < valid.length; i++) valid[i].eviction = evictions[i]
 
+	// Phase 2b: delete all SQLite sessions together in ONE atomic fork-safe transaction!
+	const sqliteIds = valid.filter((p) => p.isSqlite).map((p) => p.sessionId)
+	let sqliteOut = new Map()
+	if (sqliteIds.length > 0) {
+		try {
+			sqliteOut = await deleteSqliteSessions(ctx, sqliteIds)
+		} catch (error) {
+			for (const sid of sqliteIds) sqliteOut.set(sid, { error })
+		}
+	}
+
 	// Phase 3: remove dirs/snapshots, clear projection caches via single FIFO
 	// batch barrier (or shared reap window), and release registry references.
 	const batchProjPromise = hasBatchProjBarrier
-		? projTable.deleteMany(valid.map((p) => p.sessionId)).catch(() => 0)
+		? projTable.deleteMany(valid.filter((p) => sqliteOut.get(p.sessionId)?.error === undefined).map((p) => p.sessionId)).catch(() => 0)
 		: Promise.resolve(0)
 
 	const removed = await mapLimited(valid, IO_CONCURRENCY, async (p) => {
+		const sq = sqliteOut.get(p.sessionId)
+		if (sq?.error !== undefined) return { ...p, error: sq.error }
 		try {
 			const [dirRes, cacheRes, snapRes, regRes] = await Promise.all([
 				Promise.all(p.dirs.map((d) => removeIfPresent(d))),
@@ -2216,6 +2255,7 @@ async function destroyBatch(ctx, ids) {
 			return {
 				...p,
 				removedDirs,
+				removedSqlite: (sq?.removedRows ?? 0) > 0,
 				removedCache: hasBatchProjBarrier ? p.cacheExisted : cacheRes,
 				removedSnapshots: snapRes,
 				released: regRes,
@@ -2272,6 +2312,7 @@ async function destroyBatch(ctx, ids) {
 		out.set(r.sessionId, {
 			sessionId: r.sessionId,
 			removedDirs: r.alreadyGone ? 0 : r.removedDirs,
+			removedSqlite: r.removedSqlite === true,
 			removedCache: r.removedCache,
 			removedSnapshots: r.removedSnapshots,
 			evicted: r.eviction.evicted,
@@ -2306,10 +2347,13 @@ async function sweepOrphans(ctx) {
 	if (orphans.length === 0) return { swept: 0, skipped: 0, freedBytes: 0, outcomes: [] }
 
 	const index = ctx?.[CORPUS_INDEX_KEY]
+	const hasSqliteOrphan = orphans.some((h) => isSqliteSnapshot(index?.snapshotById?.get?.(h.id)))
+	const sqliteSizes = hasSqliteOrphan ? await readSqliteSessionSizes(ctx) : new Map()
 	const sizeById = new Map()
 	for (const header of orphans) {
 		const snap = index?.snapshotById?.get?.(header.id)
-		if (Number.isFinite(snap?.sizeBytes)) sizeById.set(header.id, snap.sizeBytes)
+		const bytes = sqliteSizes.has(header.id) ? sqliteSizes.get(header.id) : snap?.sizeBytes
+		if (Number.isFinite(bytes)) sizeById.set(header.id, bytes)
 	}
 
 	const checked = await mapLimited(orphans, IO_CONCURRENCY, async (header) => {
@@ -2351,12 +2395,12 @@ async function sweepOrphans(ctx) {
 				reason: String(res.error?.message ?? res.error),
 			}
 		}
-		const wasRemoved = (res?.removedDirs ?? 0) > 0 || res?.removedCache === true || res?.removedSnapshots === true
+		const wasRemoved = (res?.removedDirs ?? 0) > 0 || res?.removedSqlite === true || res?.removedCache === true || res?.removedSnapshots === true
 		if (wasRemoved) freedBytes += sizeById.get(c.header.id) ?? 0
 		return { sessionId: c.header.id, ...res }
 	})
 
-	const swept = outcomes.filter((o) => (o.removedDirs ?? 0) > 0 || o.removedCache === true || o.removedSnapshots === true).length
+	const swept = outcomes.filter((o) => (o.removedDirs ?? 0) > 0 || o.removedSqlite === true || o.removedCache === true || o.removedSnapshots === true).length
 	return { swept, skipped: outcomes.length - swept, freedBytes, outcomes }
 }
 
@@ -2450,6 +2494,7 @@ async function deleteMany(ctx, sessionIds) {
 			sessionId,
 			ok: true,
 			removedDirs: repeated ? 0 : (res?.removedDirs ?? 0),
+			removedSqlite: repeated ? false : res?.removedSqlite === true,
 			alreadyGone: repeated ? true : res?.alreadyGone === true,
 		}
 	})
@@ -2459,29 +2504,385 @@ async function deleteMany(ctx, sessionIds) {
 }
 
 /**
- * Store one session's tags, note and priority.
+ * Recursively sum the byte size of every file inside a directory.
+ *
+ * @param dirPath - absolute directory path.
+ * @returns total bytes, or 0 when absent/unreadable.
+ */
+async function dirSizeBytes(dirPath) {
+	let entries
+	try {
+		entries = await readdir(dirPath, { withFileTypes: true })
+	} catch {
+		return 0
+	}
+	let total = 0
+	for (const entry of entries) {
+		const full = join(dirPath, entry.name)
+		if (entry.isDirectory()) {
+			total += await dirSizeBytes(full)
+		} else {
+			try {
+				const st = await stat(full)
+				if (Number.isFinite(st?.size)) total += st.size
+			} catch {}
+		}
+	}
+	return total
+}
+
+/**
+ * Measure every rewind snapshot directory under `<DSH_HOME>/rewind-snapshots`.
+ *
+ * @returns `{ bytesBySession: Map<string, number>, totalBytes: number }`.
+ */
+async function scanRewindSnapshots() {
+	const root = join(dshHome(), 'rewind-snapshots')
+	const bytesBySession = new Map()
+	let entries
+	try {
+		entries = await readdir(root, { withFileTypes: true })
+	} catch {
+		return { bytesBySession, totalBytes: 0 }
+	}
+	const dirs = entries.filter((e) => e.isDirectory() && isSessionId(e.name))
+	let totalBytes = 0
+	await mapLimited(dirs, IO_CONCURRENCY, async (entry) => {
+		const size = await dirSizeBytes(join(root, entry.name))
+		bytesBySession.set(entry.name, size)
+		totalBytes += size
+	})
+	return { bytesBySession, totalBytes }
+}
+
+/**
+ * Remove rewind snapshots ONLY (never touching conversation logs, caches, or
+ * workspace records) so users can reclaim disk space while keeping chat history.
  *
  * @param ctx - the plugin context.
- * @param sessionId - the session to annotate.
- * @param body - the fields to write.
- * @returns the stored annotation.
+ * @param options.sessionIds - specific session ids to slim, or undefined for all.
+ * @param options.all - when true, slim every idle session's rewind snapshot directory.
+ * @returns `{ cleaned, skipped, freedBytes }`.
  */
-async function annotate(ctx, sessionId, body) {
-	return withStateLock(async () => {
-		const state = await readState()
-		const current = annotationFor(state, sessionId)
-		const next = {
-			tags: Array.isArray(body?.tags)
-				? [...new Set(body.tags.filter((t) => typeof t === 'string' && t.trim() !== '').map((t) => t.trim()))].slice(0, 32)
-				: current.tags,
-			note: typeof body?.note === 'string' ? body.note.slice(0, 4000) : current.note,
-			priority: Number.isFinite(body?.priority) ? Math.max(0, Math.trunc(body.priority)) : current.priority,
+async function cleanSnapshots(ctx, { sessionIds, all = false } = {}) {
+	const scan = await scanRewindSnapshots()
+	const targets = Array.isArray(sessionIds)
+		? [...new Set(sessionIds)].filter((id) => scan.bytesBySession.has(id))
+		: (all ? [...scan.bytesBySession.keys()] : [])
+	if (targets.length === 0) return { cleaned: 0, skipped: 0, freedBytes: 0 }
+
+	let cleaned = 0
+	let skipped = 0
+	let freedBytes = 0
+	await mapLimited(targets, IO_CONCURRENCY, async (sessionId) => {
+		try {
+			const activity = await sessionActivity(ctx, sessionId)
+			if (activity.length > 0) {
+				skipped++
+				return
+			}
+			const size = scan.bytesBySession.get(sessionId) ?? 0
+			const removed = await removeIfPresent(rewindSnapshotDir(sessionId))
+			if (removed) {
+				cleaned++
+				freedBytes += size
+			}
+		} catch {
+			skipped++
 		}
-		if (next.tags.length === 0 && next.note === '' && next.priority === 0) delete state.annotations[sessionId]
-		else state.annotations[sessionId] = next
-		await writeState(state)
-		return { sessionId, annotation: next }
 	})
+	return { cleaned, skipped, freedBytes }
+}
+
+/**
+ * Inspect registered workspaces for disk path existence (missing-folder check).
+ *
+ * @param ctx - the plugin context.
+ * @returns workspace health rows.
+ */
+async function inspectWorkspaces(ctx) {
+	const registry = ctx.get('workspaceRegistry')
+	const list = typeof registry?.list === 'function' ? registry.list() : []
+	if (!Array.isArray(list) || list.length === 0) return []
+	return mapLimited(list, IO_CONCURRENCY, async (ws) => {
+		const rec = ws?.record ?? ws
+		const workspaceId = rec?.id ?? ws?.id ?? ws?.workspaceId
+		const path = typeof rec?.path === 'string' ? rec.path : (typeof ws?.path === 'string' ? ws.path : '')
+		const title = typeof rec?.title === 'string' && rec.title !== '' ? rec.title : path
+		let pathExists = true
+		if (path !== '') {
+			try {
+				pathExists = (await stat(path)).isDirectory()
+			} catch {
+				pathExists = false
+			}
+		}
+		return {
+			workspaceId,
+			path,
+			title,
+			pathExists,
+			sessionCount: Array.isArray(rec?.sessionIds) ? rec.sessionIds.length : 0,
+		}
+	})
+}
+
+/**
+ * Archive or unarchive a batch of sessions through the public workspace registry.
+ *
+ * @param ctx - the plugin context.
+ * @param sessionIds - ids to update.
+ * @param archived - true to archive, false to unarchive.
+ * @returns `{ succeeded, failed, results }`.
+ */
+async function batchArchive(ctx, sessionIds, archived) {
+	const registry = ctx.get('workspaceRegistry')
+	const method = archived ? 'archiveSession' : 'unarchiveSession'
+	if (typeof registry?.[method] !== 'function') {
+		throw badRequest('当前宿主未提供归档操作接口。')
+	}
+	const uniqueIds = [...new Set(sessionIds)]
+	const results = []
+	for (const sessionId of uniqueIds) {
+		try {
+			await registry[method](sessionId)
+			results.push({ sessionId, ok: true })
+		} catch (error) {
+			results.push({ sessionId, ok: false, message: String(error?.message ?? error) })
+		}
+	}
+	const failed = results.filter((r) => !r.ok).length
+	return { succeeded: results.length - failed, failed, results }
+}
+
+/**
+ * Remove a workspace entry through the public workspace registry (used for
+ * cleaning up missing-directory workspaces).
+ *
+ * @param ctx - the plugin context.
+ * @param workspaceId - workspace id to remove.
+ * @returns `{ workspaceId, removed: true }`.
+ */
+async function removeWorkspace(ctx, workspaceId) {
+	const registry = ctx.get('workspaceRegistry')
+	if (typeof registry?.delete !== 'function') {
+		throw badRequest('当前宿主未提供移除工作区接口。')
+	}
+	await registry.delete(workspaceId)
+	return { workspaceId, removed: true }
+}
+
+/**
+ * Format an epoch timestamp as `YYYY-MM-DD HH:mm` in local time.
+ *
+ * @param ts - epoch ms.
+ * @returns formatted timestamp, or empty string.
+ */
+function formatExportTime(ts) {
+	if (!Number.isFinite(ts) || ts <= 0) return ''
+	const d = new Date(ts)
+	const pad = (n) => String(n).padStart(2, '0')
+	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/**
+ * Sanitize a conversation title into a safe cross-platform filename base.
+ *
+ * @param title - raw display title.
+ * @param sessionId - fallback session id.
+ * @returns safe filename stem (no extension).
+ */
+function safeExportStem(title, sessionId) {
+	const cleaned = String(title ?? '')
+		.replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim()
+		.slice(0, 60)
+	const shortId = String(sessionId ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(-8)
+	return cleaned !== '' ? `${cleaned}-${shortId || 'session'}` : (shortId || 'session')
+}
+
+/**
+ * Extract readable Markdown from a message content array (or string).
+ *
+ * @param content - DSH message content blocks or plain text.
+ * @param mode - `'qa'` (clean Q&A only) or `'full'` (includes reasoning & tool calls).
+ * @returns rendered Markdown string.
+ */
+function renderContentBlocks(content, mode) {
+	if (typeof content === 'string') return content.trim()
+	if (!Array.isArray(content)) return ''
+	const parts = []
+	for (const block of content) {
+		if (typeof block === 'string') {
+			if (block.trim() !== '') parts.push(block.trim())
+			continue
+		}
+		if (block === null || typeof block !== 'object') continue
+		const kind = block.kind ?? block.type
+		if (kind === 'text') {
+			const text = typeof block.text === 'string' ? block.text.trim() : ''
+			if (text !== '') parts.push(text)
+		} else if (kind === 'reasoning' || kind === 'thinking') {
+			if (mode !== 'full') continue
+			const text = typeof block.text === 'string' ? block.text.trim() : (typeof block.thinking === 'string' ? block.thinking.trim() : '')
+			if (text !== '') parts.push(`<details>\n<summary>思考过程</summary>\n\n${text}\n\n</details>`)
+		} else if (kind === 'tool-call' || kind === 'tool_use') {
+			if (mode !== 'full') continue
+			const name = String(block.name ?? 'tool')
+			const args = block.arguments ?? block.input
+			const argStr = typeof args === 'string' ? args : (args !== undefined ? JSON.stringify(args) : '')
+			const clipped = argStr.length > 300 ? `${argStr.slice(0, 300)}…` : argStr
+			parts.push(`> 调用工具 \`${name}\`${clipped !== '' ? `：\`${clipped}\`` : ''}`)
+		} else if (kind === 'image') {
+			const label = block.name ?? block.attachment?.name ?? block.attachmentId ?? ''
+			parts.push(label !== '' ? `*[图片：${label}]*` : '*[图片]*')
+		} else if (kind === 'file' || kind === 'attachment') {
+			const label = block.name ?? block.path ?? block.attachment?.name ?? ''
+			parts.push(label !== '' ? `*[附件：${label}]*` : '*[附件]*')
+		}
+	}
+	return parts.join('\n\n')
+}
+
+/**
+ * Convert a session header + event stream into a clean, readable Markdown note.
+ *
+ * Works identically on both JSONL and SQLite sessions because both expose the
+ * same logical event stream through `sessionPersistence.open(id, 'read')`.
+ *
+ * @param header - session header.
+ * @param events - ordered session events.
+ * @param options.mode - `'qa'` (clean Q&A only) or `'full'`.
+ * @param options.title - optional preferred display title from Client.
+ * @returns `{ title, filename, markdown, messageCount }`.
+ */
+function formatSessionMarkdown(header, events, { mode = 'qa', title } = {}) {
+	let resolvedTitle = typeof title === 'string' && title.trim() !== '' ? title.trim() : ''
+	for (const ev of events) {
+		if (ev?.type === 'session/title') {
+			const candidate = ev?.data?.title ?? ev?.data?.text
+			if (typeof candidate === 'string' && candidate.trim() !== '') resolvedTitle = candidate.trim()
+		}
+	}
+	if (resolvedTitle === '') resolvedTitle = header?.id ?? '未命名会话'
+
+	const lines = [
+		`# ${resolvedTitle}`,
+		'',
+		`- 会话 ID：\`${header?.id ?? ''}\``,
+		...(typeof header?.cwd === 'string' && header.cwd !== '' ? [`- 工作目录：\`${header.cwd}\``] : []),
+		...(Number.isFinite(header?.createdAt) ? [`- 创建时间：${formatExportTime(header.createdAt)}`] : []),
+		`- 导出模式：${mode === 'full' ? '完整记录（含思考与工具调用）' : '仅保留问答'}`,
+		'',
+		'---',
+		'',
+	]
+
+	let messageCount = 0
+	for (const ev of events) {
+		if (ev === null || typeof ev !== 'object') continue
+		const ts = formatExportTime(ev.time)
+		const tsSuffix = ts !== '' ? ` · ${ts}` : ''
+		if (ev.type === 'user/message') {
+			const srcKind = ev.data?.source?.kind
+			if (srcKind !== undefined && srcKind !== 'user' && srcKind !== 'human') continue
+			const content = ev.data?.content ?? ev.data?.message?.content
+			const text = renderContentBlocks(content, mode)
+			if (text === '') continue
+			messageCount++
+			lines.push(`## 用户${tsSuffix}`, '', text, '')
+		} else if (ev.type === 'assistant/message') {
+			const content = ev.data?.message?.content ?? ev.data?.content
+			const text = renderContentBlocks(content, mode)
+			if (text === '') continue
+			messageCount++
+			lines.push(`## 助手${tsSuffix}`, '', text, '')
+		} else if (mode === 'full' && ev.type === 'tool/result') {
+			const content = ev.data?.message?.content ?? ev.data?.content
+			const text = renderContentBlocks(content, mode)
+			if (text === '') continue
+			const clipped = text.length > 600 ? `${text.slice(0, 600)}\n…（已截断）` : text
+			const toolName = ev.data?.message?.source?.name ?? ev.data?.name ?? '工具结果'
+			lines.push(`<details>\n<summary>${toolName}</summary>\n\n\`\`\`\n${clipped}\n\`\`\`\n\n</details>`, '')
+		}
+	}
+
+	if (messageCount === 0) {
+		lines.push('*（该会话暂无可导出的对话内容）*', '')
+	}
+
+	return {
+		title: resolvedTitle,
+		filename: `${safeExportStem(resolvedTitle, header?.id)}.md`,
+		markdown: lines.join('\n'),
+		messageCount,
+	}
+}
+
+/**
+ * Export one or more sessions as clean Markdown notes (JSONL & SQLite unified).
+ *
+ * @param ctx - the plugin context.
+ * @param sessionIds - session ids to export.
+ * @param options.mode - `'qa'` or `'full'`.
+ * @param options.titles - optional map of `sessionId -> displayTitle`.
+ * @returns `{ files, total, failed, errors }`.
+ */
+async function exportSessions(ctx, sessionIds, { mode = 'qa', titles = {} } = {}) {
+	const persist = ctx.get('sessionPersistence')
+	if (typeof persist?.open !== 'function') {
+		throw badRequest('当前宿主不支持读取会话内容以导出。')
+	}
+	const uniqueIds = [...new Set(sessionIds)]
+	const usedNames = new Set()
+	const files = []
+	const errors = []
+
+	const outcomes = await mapLimited(uniqueIds, 6, async (sessionId) => {
+		let handle
+		try {
+			handle = await persist.open(sessionId, 'read')
+			const readRes = await handle.read(0)
+			const events = Array.isArray(readRes?.events) ? readRes.events : []
+			const formatted = formatSessionMarkdown(handle.header ?? { id: sessionId }, events, {
+				mode,
+				title: titles[sessionId],
+			})
+			return { ok: true, sessionId, ...formatted }
+		} catch (error) {
+			return { ok: false, sessionId, message: String(error?.message ?? error) }
+		} finally {
+			try { await handle?.close?.() } catch {}
+		}
+	})
+
+	for (const item of outcomes) {
+		if (!item.ok) {
+			errors.push({ sessionId: item.sessionId, message: item.message })
+			continue
+		}
+		let filename = item.filename
+		let suffix = 2
+		while (usedNames.has(filename.toLowerCase())) {
+			filename = item.filename.replace(/\.md$/i, `-${suffix++}.md`)
+		}
+		usedNames.add(filename.toLowerCase())
+		files.push({
+			sessionId: item.sessionId,
+			title: item.title,
+			filename,
+			markdown: item.markdown,
+			messageCount: item.messageCount,
+		})
+	}
+
+	return {
+		files,
+		total: uniqueIds.length,
+		failed: errors.length,
+		errors,
+	}
 }
 
 /** Hard dependency: without Connection there is no authenticated route. */

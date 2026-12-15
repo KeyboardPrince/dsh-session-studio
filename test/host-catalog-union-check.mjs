@@ -190,23 +190,20 @@ let onDelay = null
 const setTimeoutFake = (fn) => { const revive = onDelay; onDelay = null; if (revive !== null) revive(); fn(); return 0 }
 
 const names = ['dshHome', 'encodeSegment', 'isSessionId', 'sessionRoot', 'projectionCachePath', 'rewindSnapshotDir',
-	'trashRoot', 'stateDir', 'reapWindowMs', 'sleep', 'findSessionDirs', 'exists', 'removeIfPresent',
-	'movePath', 'readTrashManifest', 'listTrashEntries', 'statePath', 'emptyState', 'readState',
-	'writeState', 'annotationFor', 'sessionActivity', 'isLive', 'sessionHeader', 'refuseSubagent',
-	'evictFromLiveStore', 'releaseRegistryReferences', 'announceRemoval', 'findSubagentDescendants',
-	'destroySession', 'purgeSession']
+	'stateDir', 'reapWindowMs', 'sleep', 'findSessionDirs', 'exists', 'removeIfPresent',
+	'statePath', 'emptyState', 'readState', 'writeState', 'sessionActivity', 'isLive',
+	'sessionHeader', 'refuseSubagent', 'evictFromLiveStore', 'releaseRegistryReferences',
+	'announceRemoval', 'findSubagentDescendants', 'destroySession', 'purgeSession']
 const body = names.map((n) => extractFunction(source, n)).join('\n\n')
 
-// The extracted functions read two module-level constants that live outside any
-// function body, so they are re-declared here from the source of truth: pulling
-// the literal out of index.js keeps this test from drifting if either is renamed.
+// The extracted functions read one module-level constant that lives outside any
+// function body, so it is re-declared here from the source of truth.
 const literal = (name) => {
 	const match = new RegExp(`const ${name} = '([^']+)'`).exec(source)
 	if (match === null) throw new Error(`cannot find const ${name} in index.js`)
 	return match[1]
 }
-const CONSTANTS = `const TRASH_DIR_NAME = ${JSON.stringify(literal('TRASH_DIR_NAME'))}\n`
-	+ `const STATE_DIR_NAME = ${JSON.stringify(literal('STATE_DIR_NAME'))}\n`
+const CONSTANTS = `const STATE_DIR_NAME = ${JSON.stringify(literal('STATE_DIR_NAME'))}\n`
 
 // eslint-disable-next-line no-new-func
 const { purgeSession } = new Function(

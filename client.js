@@ -53,6 +53,163 @@ window.__ModuleLoader__.load({
 		// Store
 		// ---------------------------------------------------------------------
 
+		/** LocalStorage key mirroring the Host `workspaceAutoOrder` preference for zero-latency boot. */
+		const AUTO_ORDER_STORAGE_KEY = 'dsh-session-studio.workspaceAutoOrder'
+		/** Stale threshold for the quick filter (30 days in ms). */
+		const STALE_30D_MS = 30 * 24 * 60 * 60 * 1000
+		/** Byte threshold for the "nearly empty" quick filter (5 KB). */
+		const TINY_SESSION_BYTES = 5 * 1024
+
+		/**
+		 * Read the workspace auto-order preference synchronously on boot.
+		 *
+		 * @returns whether automatic recency ordering is enabled (default true).
+		 */
+		function readStoredAutoOrder() {
+			try {
+				return globalThis.localStorage?.getItem?.(AUTO_ORDER_STORAGE_KEY) !== 'false'
+			} catch {
+				return true
+			}
+		}
+
+		/** Persist the workspace auto-order preference in localStorage when available. */
+		function writeStoredAutoOrder(enabled) {
+			try {
+				globalThis.localStorage?.setItem?.(AUTO_ORDER_STORAGE_KEY, enabled ? 'true' : 'false')
+			} catch {}
+		}
+
+		// ---------------------------------------------------------------------
+		// Minimal zero-dependency UTF-8 ZIP builder (STORE method, RFC/PKWARE)
+		// ---------------------------------------------------------------------
+
+		let crc32Table = null
+		function crc32Of(bytes) {
+			if (crc32Table === null) {
+				crc32Table = new Uint32Array(256)
+				for (let i = 0; i < 256; i++) {
+					let c = i
+					for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+					crc32Table[i] = c >>> 0
+				}
+			}
+			let crc = 0xffffffff
+			for (let i = 0; i < bytes.length; i++) crc = crc32Table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8)
+			return (crc ^ 0xffffffff) >>> 0
+		}
+
+		/**
+		 * Pack UTF-8 text files into a standard PKZIP archive (method 0 / STORE)
+		 * with UTF-8 filename flag (bit 11 = 0x0800) so Chinese titles open cleanly
+		 * on Windows, macOS, and Linux without any external library.
+		 *
+		 * @param files - `{ filename: string, content: string }[]`.
+		 * @returns `Uint8Array` containing the valid `.zip` file bytes.
+		 */
+		function buildZipBytes(files) {
+			const encoder = new TextEncoder()
+			const now = new Date()
+			const dosTime = ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f)
+			const dosDate = ((Math.max(1980, now.getFullYear()) - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()
+
+			const localParts = []
+			const centralParts = []
+			let offset = 0
+
+			for (const file of files) {
+				const nameBytes = encoder.encode(String(file.filename ?? 'session.md'))
+				const dataBytes = encoder.encode(String(file.content ?? ''))
+				const crc = crc32Of(dataBytes)
+
+				const local = new Uint8Array(30 + nameBytes.length)
+				const lv = new DataView(local.buffer)
+				lv.setUint32(0, 0x04034b50, true)
+				lv.setUint16(4, 20, true)
+				lv.setUint16(6, 0x0800, true) // UTF-8 filename
+				lv.setUint16(8, 0, true) // STORE
+				lv.setUint16(10, dosTime, true)
+				lv.setUint16(12, dosDate, true)
+				lv.setUint32(14, crc, true)
+				lv.setUint32(18, dataBytes.length, true)
+				lv.setUint32(22, dataBytes.length, true)
+				lv.setUint16(26, nameBytes.length, true)
+				lv.setUint16(28, 0, true)
+				local.set(nameBytes, 30)
+				localParts.push(local, dataBytes)
+
+				const central = new Uint8Array(46 + nameBytes.length)
+				const cv = new DataView(central.buffer)
+				cv.setUint32(0, 0x02014b50, true)
+				cv.setUint16(4, 20, true)
+				cv.setUint16(6, 20, true)
+				cv.setUint16(8, 0x0800, true)
+				cv.setUint16(10, 0, true)
+				cv.setUint16(12, dosTime, true)
+				cv.setUint16(14, dosDate, true)
+				cv.setUint32(16, crc, true)
+				cv.setUint32(20, dataBytes.length, true)
+				cv.setUint32(24, dataBytes.length, true)
+				cv.setUint16(28, nameBytes.length, true)
+				cv.setUint16(30, 0, true)
+				cv.setUint16(32, 0, true)
+				cv.setUint16(34, 0, true)
+				cv.setUint16(36, 0, true)
+				cv.setUint32(38, 0, true)
+				cv.setUint32(42, offset, true)
+				central.set(nameBytes, 46)
+				centralParts.push(central)
+
+				offset += local.length + dataBytes.length
+			}
+
+			let centralSize = 0
+			for (const c of centralParts) centralSize += c.length
+
+			const eocd = new Uint8Array(22)
+			const ev = new DataView(eocd.buffer)
+			ev.setUint32(0, 0x06054b50, true)
+			ev.setUint16(4, 0, true)
+			ev.setUint16(6, 0, true)
+			ev.setUint16(8, files.length, true)
+			ev.setUint16(10, files.length, true)
+			ev.setUint32(12, centralSize, true)
+			ev.setUint32(16, offset, true)
+			ev.setUint16(20, 0, true)
+
+			const total = offset + centralSize + eocd.length
+			const out = new Uint8Array(total)
+			let pos = 0
+			for (const p of localParts) { out.set(p, pos); pos += p.length }
+			for (const c of centralParts) { out.set(c, pos); pos += c.length }
+			out.set(eocd, pos)
+			return out
+		}
+
+		/** Trigger a browser file download (or invoke the test download hook when present). */
+		function triggerDownload(data, filename, mimeType) {
+			if (typeof globalThis.__DSH_SESSION_STUDIO_ON_DOWNLOAD__ === 'function') {
+				globalThis.__DSH_SESSION_STUDIO_ON_DOWNLOAD__({ data, filename, mimeType })
+				return
+			}
+			const doc = globalThis.document
+			const URLApi = globalThis.URL
+			const BlobCtor = globalThis.Blob
+			if (typeof doc?.createElement !== 'function' || typeof URLApi?.createObjectURL !== 'function' || typeof BlobCtor !== 'function') {
+				return
+			}
+			const blob = new BlobCtor([data], { type: mimeType })
+			const url = URLApi.createObjectURL(blob)
+			const link = doc.createElement('a')
+			link.href = url
+			link.download = filename
+			link.style.display = 'none'
+			doc.body?.appendChild?.(link)
+			link.click?.()
+			link.remove?.()
+			globalThis.setTimeout?.(() => URLApi.revokeObjectURL?.(url), 1000)
+		}
+
 		/**
 		 * Minimal observable store.
 		 *
@@ -420,20 +577,16 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * Combine in-memory Client catalog snapshots with Host disk-usage and
-		 * orphan metadata for the Settings -> Session Management section.
-		 *
-		 * Renders immediately from Client snapshots while Host enrichment loads
-		 * in the background; once Host rows arrive, rolls attached subagent bytes
-		 * up to their owning parent conversation (so sort-by-size reflects true
-		 * reclaimable disk space) and extracts orphan subagent metrics.
+		 * Combine in-memory Client catalog snapshots with Host disk-usage,
+		 * rewind-snapshot, workspace-health, and orphan metadata for Settings.
 		 *
 		 * @param ctx - the Client plugin context.
-		 * @param hostRows - persisted rows from `action: 'list'`, or null while loading.
-		 * @param removedIds - Set of session ids already removed in this view.
-		 * @returns `{ rows, workspaces, stats }`.
+		 * @param hostData - payload from `action: 'list'`, or null while loading.
+		 * @param removedIds - Set of session ids already deleted in this view.
+		 * @param removedWsIds - Set of workspace ids already removed in this view.
+		 * @returns `{ rows, workspaces, workspaceRanking, stats }`.
 		 */
-		function collectSessionManagementData(ctx, hostRows, removedIds) {
+		function collectSessionManagementData(ctx, hostData, removedIds, removedWsIds) {
 			const sessSnap = ctx?.get?.('sessions')?.list?.getSnapshot?.()
 			const ids = Array.isArray(sessSnap?.ids) ? sessSnap.ids : []
 			const byId = sessSnap?.byId ?? {}
@@ -441,14 +594,36 @@ window.__ModuleLoader__.load({
 			const wsItems = Array.isArray(wsSnap?.items) ? wsSnap.items : []
 			const archivedSet = new Set(Array.isArray(wsSnap?.archivedSessionIds) ? wsSnap.archivedSessionIds : [])
 			const removed = removedIds ?? new Set()
+			const removedWs = removedWsIds ?? new Set()
+
+			const hostRows = Array.isArray(hostData?.sessions) ? hostData.sessions : null
+			const hostWsById = new Map()
+			if (Array.isArray(hostData?.workspaces)) {
+				for (const w of hostData.workspaces) {
+					if (typeof w?.workspaceId === 'string') hostWsById.set(w.workspaceId, w)
+				}
+			}
+			const snapSummary = hostData?.rewindSnapshots ?? null
 
 			const wsBySession = new Map()
+			const wsMetaById = new Map()
 			const workspaces = []
 			for (const ws of wsItems) {
 				const wid = ws?.workspaceId
-				if (typeof wid !== 'string') continue
+				if (typeof wid !== 'string' || removedWs.has(wid)) continue
 				const title = typeof ws.title === 'string' && ws.title !== '' ? ws.title : (typeof ws.path === 'string' ? ws.path : wid)
-				workspaces.push({ workspaceId: wid, title, count: 0 })
+				const hostWs = hostWsById.get(wid)
+				const entry = {
+					workspaceId: wid,
+					title,
+					path: typeof ws.path === 'string' ? ws.path : (typeof hostWs?.path === 'string' ? hostWs.path : ''),
+					pathExists: hostWs?.pathExists !== false,
+					count: 0,
+					bytes: 0,
+					snapshotBytes: 0,
+				}
+				workspaces.push(entry)
+				wsMetaById.set(wid, entry)
 				for (const sid of ws.sessionIds ?? []) {
 					wsBySession.set(sid, { workspaceId: wid, workspaceTitle: title })
 				}
@@ -457,13 +632,13 @@ window.__ModuleLoader__.load({
 			// Index Host rows and roll attached subagents up to their root parent.
 			const hostById = new Map()
 			const childStatsByRoot = new Map()
-			let totalBytes = 0
+			let totalLogBytes = 0
 			let hasTotalBytes = false
 			let totalStoredCount = 0
 			let attachedSubagentCount = 0
 			let orphanCount = 0
 			let orphanBytes = 0
-			let orphanSqliteCount = 0
+			let orphanNonDeletableCount = 0
 
 			if (Array.isArray(hostRows)) {
 				hasTotalBytes = true
@@ -471,18 +646,19 @@ window.__ModuleLoader__.load({
 					if (typeof row?.sessionId !== 'string' || removed.has(row.sessionId)) continue
 					hostById.set(row.sessionId, row)
 					totalStoredCount++
-					if (Number.isFinite(row.sizeBytes)) totalBytes += row.sizeBytes
+					if (Number.isFinite(row.sizeBytes)) totalLogBytes += row.sizeBytes
 				}
 
 				for (const row of hostById.values()) {
 					if (row.orphan === true) {
 						orphanCount++
 						if (Number.isFinite(row.sizeBytes)) orphanBytes += row.sizeBytes
-						if (row.storageKind === 'sqlite') orphanSqliteCount++
+						if (row.deletable === false || (row.storageKind === 'sqlite' && row.deletable !== true)) {
+							orphanNonDeletableCount++
+						}
 						continue
 					}
 					if (row.origin === 'subagent' && typeof row.parentSession === 'string') {
-						// Walk parent chain (with cycle guard) to attribute child bytes to root conversation.
 						let cur = row
 						const seen = new Set()
 						let rootId
@@ -505,17 +681,17 @@ window.__ModuleLoader__.load({
 							attachedSubagentCount++
 							let acc = childStatsByRoot.get(rootId)
 							if (acc === undefined) {
-								acc = { count: 0, bytes: 0 }
+								acc = { count: 0, bytes: 0, snapshotBytes: 0 }
 								childStatsByRoot.set(rootId, acc)
 							}
 							acc.count++
 							if (Number.isFinite(row.sizeBytes)) acc.bytes += row.sizeBytes
+							if (Number.isFinite(row.snapshotBytes)) acc.snapshotBytes += row.snapshotBytes
 						}
 					}
 				}
 			}
 
-			const wsCounts = new Map()
 			const rows = []
 			for (const id of ids) {
 				if (removed.has(id)) continue
@@ -523,17 +699,30 @@ window.__ModuleLoader__.load({
 				if (row === undefined) continue
 				if (row.origin === 'subagent' || row.origin === 'side') continue
 				const wsInfo = wsBySession.get(id)
-				if (wsInfo !== undefined) {
-					wsCounts.set(wsInfo.workspaceId, (wsCounts.get(wsInfo.workspaceId) ?? 0) + 1)
-				}
 				const hostMeta = hostById.get(id)
 				const childStats = childStatsByRoot.get(id)
 				const ownBytes = Number.isFinite(hostMeta?.sizeBytes) ? hostMeta.sizeBytes : undefined
 				const childCount = childStats?.count ?? 0
 				const childBytes = childStats?.bytes ?? 0
-				const sizeBytes = ownBytes !== undefined
+				const logBytes = ownBytes !== undefined
 					? ownBytes + childBytes
 					: (childCount > 0 ? childBytes : undefined)
+				const snapshotBytes = (Number.isFinite(hostMeta?.snapshotBytes) ? hostMeta.snapshotBytes : 0) + (childStats?.snapshotBytes ?? 0)
+				const totalRowBytes = logBytes !== undefined
+					? logBytes + snapshotBytes
+					: (snapshotBytes > 0 ? snapshotBytes : undefined)
+				const sqlite = hostMeta?.storageKind === 'sqlite'
+				const deletable = !sqlite || hostMeta?.deletable === true
+
+				if (wsInfo !== undefined) {
+					const wsEntry = wsMetaById.get(wsInfo.workspaceId)
+					if (wsEntry !== undefined) {
+						wsEntry.count++
+						wsEntry.bytes += totalRowBytes ?? 0
+						wsEntry.snapshotBytes += snapshotBytes
+					}
+				}
+
 				const displayTitle = typeof row.displayTitle === 'string' && row.displayTitle !== ''
 					? row.displayTitle
 					: (typeof row.title === 'string' && row.title !== '' ? row.title : id)
@@ -545,27 +734,46 @@ window.__ModuleLoader__.load({
 					workspaceTitle: wsInfo?.workspaceTitle ?? '',
 					archived: archivedSet.has(id),
 					running: row.running === true,
+					blank: row.blank === true,
 					updatedAt: Number.isFinite(row.updatedAt) ? row.updatedAt : (Number.isFinite(hostMeta?.createdAt) ? hostMeta.createdAt : 0),
-					sizeBytes,
+					ownBytes,
+					logBytes,
+					snapshotBytes,
+					sizeBytes: totalRowBytes,
 					childCount,
-					sqlite: hostMeta?.storageKind === 'sqlite',
+					sqlite,
+					deletable,
 				})
 			}
 
-			for (const ws of workspaces) ws.count = wsCounts.get(ws.workspaceId) ?? 0
+			const totalSnapshotBytes = Number.isFinite(snapSummary?.totalBytes) ? snapSummary.totalBytes : 0
+			const snapshotSessionCount = Number.isFinite(snapSummary?.sessionCount) ? snapSummary.sessionCount : 0
+			const totalBytes = totalLogBytes + totalSnapshotBytes
+
+			const workspaceRanking = workspaces.slice().sort((a, b) => {
+				// Surface broken/missing-directory workspaces prominently, then largest storage first.
+				if (a.pathExists !== b.pathExists) return a.pathExists ? 1 : -1
+				if (b.bytes !== a.bytes) return b.bytes - a.bytes
+				return b.count - a.count
+			})
 
 			return {
 				rows,
 				workspaces: workspaces.filter((ws) => ws.count > 0),
+				workspaceRanking,
 				stats: {
 					totalBytes,
+					totalLogBytes,
+					totalSnapshotBytes,
+					snapshotSessionCount,
 					hasTotalBytes,
 					totalStoredCount,
 					attachedSubagentCount,
 					orphanCount,
 					orphanBytes,
-					orphanSqliteCount,
-					sweepableOrphanCount: Math.max(0, orphanCount - orphanSqliteCount),
+					orphanNonDeletableCount,
+					sweepableOrphanCount: Math.max(0, orphanCount - orphanNonDeletableCount),
+					missingWorkspaceCount: workspaces.filter((w) => !w.pathExists).length,
 				},
 			}
 		}
@@ -577,7 +785,6 @@ window.__ModuleLoader__.load({
 		function DeleteConfirmDialog({ requestStore, noticeStore, settle, t }) {
 			const request = useSyncExternalStore(requestStore.subscribe, requestStore.getSnapshot)
 			const notice = useSyncExternalStore(noticeStore.subscribe, noticeStore.getSnapshot)
-			// Keyed by session so in-flight and error state die with the dialog.
 			return h(Fragment, null,
 				request !== null && h(DeleteConfirmForm, { key: request.sessionId, request, requestStore, noticeStore, settle, t }),
 				notice !== null && h(DeleteNoticeDialog, { key: notice, notice, noticeStore, t }))
@@ -588,13 +795,16 @@ window.__ModuleLoader__.load({
 		 *
 		 * Mounts ONLY while the user is viewing this tab in Settings (zero idle
 		 * DOM, subscriptions, or Host calls otherwise). Provides:
-		 * 1. Disk storage overview (total size, active/archived counts, selected size)
-		 * 2. One-click orphan subagent sweep with live count/size preview & confirmation
-		 * 3. Full bulk permanent-delete console with status/workspace filters, keyword
-		 *    search, sort by recency or disk size, Shift+Click range select, 200-cap
-		 *    select-all, two-step confirmation, and per-row error reporting.
+		 * 1. Disk storage overview (total logs + rewind snapshots, active/archived, selected)
+		 * 2. Quick space slimming: clear rewind snapshots (preserving chats) & sweep orphan subagents
+		 * 3. Per-workspace storage ranking & missing-directory workspace cleanup
+		 * 4. Full session organizer: status + quick filters (30d stale / nearly empty),
+		 *    workspace filter, search, sort by recency or disk size, open-to-preview,
+		 *    Markdown note export (clean Q&A / full, single .md or batch .zip),
+		 *    batch archive/unarchive, slim selected snapshots, and bulk permanent delete
+		 * 5. Sidebar automatic workspace ordering preference switch
 		 */
-		function SessionManagementSection({ ctx, settleBulk, t }) {
+		function SessionManagementSection({ ctx, close, settleBulk, workspaceOrderStore, t }) {
 			const translate = typeof t === 'function' ? t : (key, params) => {
 				let text = DICTIONARIES.zh[key] ?? key
 				if (params !== undefined) text = text.replace(/\{(\w+)\}/g, (_m, k) => String(params[k] ?? ''))
@@ -602,25 +812,38 @@ window.__ModuleLoader__.load({
 			}
 
 			const [filter, setFilter] = useState('all')
+			const [quickStale, setQuickStale] = useState(false)
+			const [quickTiny, setQuickTiny] = useState(false)
 			const [workspaceFilter, setWorkspaceFilter] = useState('all')
 			const [sortBy, setSortBy] = useState('recent')
 			const [query, setQuery] = useState('')
 			const [selected, setSelected] = useState(() => new Set())
 			const [removedIds, setRemovedIds] = useState(() => new Set())
-			const [hostRows, setHostRows] = useState(null)
+			const [removedWsIds, setRemovedWsIds] = useState(() => new Set())
+			const [hostData, setHostData] = useState(null)
 			const [loadingHost, setLoadingHost] = useState(true)
 			const [hostError, setHostError] = useState(null)
 			const [confirming, setConfirming] = useState(false)
-			const [deleting, setDeleting] = useState(false)
+			const [busyAction, setBusyAction] = useState(null)
 			const [error, setError] = useState(null)
 			const [summary, setSummary] = useState(null)
 			const [rowErrors, setRowErrors] = useState(() => new Map())
 			const [orphanConfirming, setOrphanConfirming] = useState(false)
-			const [sweepingOrphans, setSweepingOrphans] = useState(false)
 			const [orphanNotice, setOrphanNotice] = useState(null)
 			const [orphanError, setOrphanError] = useState(null)
+			const [snapConfirming, setSnapConfirming] = useState(false)
+			const [snapNotice, setSnapNotice] = useState(null)
+			const [snapError, setSnapError] = useState(null)
+			const [exportCleanQa, setExportCleanQa] = useState(true)
+			const [showAllWorkspaces, setShowAllWorkspaces] = useState(false)
+			const [removingWsId, setRemovingWsId] = useState(null)
+			const [wsNotice, setWsNotice] = useState(null)
 			const lastAnchorRef = useRef(null)
 			const mountedRef = useRef(true)
+
+			const autoOrderEnabled = workspaceOrderStore !== undefined
+				? useSyncExternalStore(workspaceOrderStore.subscribe, workspaceOrderStore.getSnapshot)
+				: true
 
 			// Subscribe to live catalog & workspace stores ONLY while this Settings tab is mounted.
 			const sessList = ctx?.get?.('sessions')?.list
@@ -640,7 +863,11 @@ window.__ModuleLoader__.load({
 				return requestHostList(forceRefreshSizes)
 					.then((payload) => {
 						if (!mountedRef.current) return
-						setHostRows(Array.isArray(payload?.sessions) ? payload.sessions : [])
+						setHostData(payload)
+						if (typeof payload?.settings?.workspaceAutoOrder === 'boolean' && workspaceOrderStore !== undefined) {
+							writeStoredAutoOrder(payload.settings.workspaceAutoOrder)
+							workspaceOrderStore.set(payload.settings.workspaceAutoOrder)
+						}
 						setLoadingHost(false)
 					})
 					.catch((reason) => {
@@ -658,9 +885,12 @@ window.__ModuleLoader__.load({
 				}, [])
 			}
 
-			const { rows: survivingRows, workspaces, stats } = useMemo
-				? useMemo(() => collectSessionManagementData(ctx, hostRows, removedIds), [ctx, hostRows, liveSessSnap, liveWsSnap, removedIds])
-				: collectSessionManagementData(ctx, hostRows, removedIds)
+			const { rows: survivingRows, workspaces, workspaceRanking, stats } = useMemo
+				? useMemo(
+					() => collectSessionManagementData(ctx, hostData, removedIds, removedWsIds),
+					[ctx, hostData, liveSessSnap, liveWsSnap, removedIds, removedWsIds],
+				)
+				: collectSessionManagementData(ctx, hostData, removedIds, removedWsIds)
 
 			const activeWorkspaceFilter = workspaceFilter !== 'all' && !workspaces.some((w) => w.workspaceId === workspaceFilter)
 				? 'all'
@@ -670,10 +900,16 @@ window.__ModuleLoader__.load({
 				? survivingRows
 				: survivingRows.filter((r) => r.workspaceId === activeWorkspaceFilter)
 
+			const nowMs = Date.now()
+			const isStaleRow = (row) => Number.isFinite(row.updatedAt) && row.updatedAt > 0 && (nowMs - row.updatedAt) >= STALE_30D_MS
+			const isTinyRow = (row) => row.blank === true || (Number.isFinite(row.ownBytes) && row.ownBytes < TINY_SESSION_BYTES)
+
 			const counts = {
 				all: scopedByWorkspace.length,
 				active: scopedByWorkspace.filter((r) => !r.archived).length,
 				archived: scopedByWorkspace.filter((r) => r.archived).length,
+				stale: scopedByWorkspace.filter(isStaleRow).length,
+				tiny: scopedByWorkspace.filter(isTinyRow).length,
 			}
 
 			const totalActiveCount = survivingRows.filter((r) => !r.archived).length
@@ -683,6 +919,8 @@ window.__ModuleLoader__.load({
 			const filteredRows = scopedByWorkspace.filter((row) => {
 				if (filter === 'active' && row.archived) return false
 				if (filter === 'archived' && !row.archived) return false
+				if (quickStale && !isStaleRow(row)) return false
+				if (quickTiny && !isTinyRow(row)) return false
 				if (needle !== '') {
 					const hay = `${row.displayTitle}\n${row.workspaceTitle}\n${row.cwd}`.toLowerCase()
 					if (!hay.includes(needle)) return false
@@ -701,16 +939,26 @@ window.__ModuleLoader__.load({
 				return a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0
 			})
 
-			const busy = deleting || sweepingOrphans
-			const isSelectable = (row) => row.running !== true && row.sqlite !== true
+			const busy = busyAction !== null
+			const isSelectable = (row) => row.running !== true && row.deletable !== false
 			const rowById = new Map(survivingRows.map((r) => [r.sessionId, r]))
 			const eligibleSelectedIds = []
 			let selectedBytes = 0
 			let hasSelectedBytes = false
+			let selectedActiveIds = []
+			let selectedArchivedIds = []
+			let selectedSnapshotIds = []
+			let selectedSnapshotBytes = 0
 			for (const id of selected) {
 				const r = rowById.get(id)
 				if (r === undefined || !isSelectable(r)) continue
 				eligibleSelectedIds.push(id)
+				if (r.archived) selectedArchivedIds.push(id)
+				else selectedActiveIds.push(id)
+				if (r.snapshotBytes > 0) {
+					selectedSnapshotIds.push(id)
+					selectedSnapshotBytes += r.snapshotBytes
+				}
 				if (Number.isFinite(r.sizeBytes)) {
 					selectedBytes += r.sizeBytes
 					hasSelectedBytes = true
@@ -785,6 +1033,27 @@ window.__ModuleLoader__.load({
 				lastAnchorRef.current = null
 			}
 
+			const openSessionPreview = (row, event) => {
+				event?.stopPropagation?.()
+				if (busy || row.archived) return
+				try {
+					ctx?.get?.('uiWorkspace')?.openSession?.(row.sessionId)
+					close?.()
+				} catch (reason) {
+					setError(reason instanceof Error ? reason.message : String(reason))
+				}
+			}
+
+			const toggleAutoOrder = () => {
+				if (busy) return
+				const next = !autoOrderEnabled
+				writeStoredAutoOrder(next)
+				workspaceOrderStore?.set?.(next)
+				requestSaveSettings({ workspaceAutoOrder: next }).catch(() => {
+					// LocalStorage already holds the choice; Host sync is best-effort.
+				})
+			}
+
 			const runBulkDelete = () => {
 				const ids = eligibleSelectedIds
 				if (ids.length === 0 || busy) return
@@ -793,7 +1062,7 @@ window.__ModuleLoader__.load({
 					const r = rowById.get(id)
 					if (Number.isFinite(r?.sizeBytes)) expectedFreed.set(id, r.sizeBytes)
 				}
-				setDeleting(true)
+				setBusyAction('delete')
 				setError(null)
 				setSummary(null)
 				requestBulkPurge(ids)
@@ -838,25 +1107,178 @@ window.__ModuleLoader__.load({
 						})
 						setRowErrors(nextRowErrors)
 						setSummary({
+							kind: 'delete',
 							succeeded: succeededIds.length,
 							failed: nextRowErrors.size,
 							freedBytes: hasFreedBytes ? freedBytes : undefined,
 						})
 						setConfirming(false)
-						setDeleting(false)
+						setBusyAction(null)
 						loadHostData(true)
 					})
 					.catch((reason) => {
 						if (!mountedRef.current) return
-						setDeleting(false)
+						setBusyAction(null)
 						setConfirming(false)
 						setError(reason instanceof Error ? reason.message : String(reason))
 					})
 			}
 
+			const runBatchArchive = (archived) => {
+				const targetIds = archived ? selectedActiveIds : selectedArchivedIds
+				if (targetIds.length === 0 || busy) return
+				setBusyAction(archived ? 'archive' : 'unarchive')
+				setConfirming(false)
+				setError(null)
+				setSummary(null)
+
+				const wsSvc = ctx?.get?.('workspaces')
+				const clientMethod = archived ? wsSvc?.archiveSession : wsSvc?.unarchiveSession
+
+				const run = async () => {
+					let succeeded = 0
+					const nextRowErrors = new Map()
+					if (typeof clientMethod === 'function') {
+						// If archiving the active mainView session, switch away to a surviving unarchived row first.
+						if (archived) {
+							const snap = ctx?.get?.('sessions')?.list?.getSnapshot?.()
+							const byId = snap?.byId ?? {}
+							const activeTarget = targetIds.find((id) => (byId[id]?.retainedBy?.mainView ?? 0) > 0)
+							if (activeTarget !== undefined) {
+								const targetSet = new Set(targetIds)
+								const curArchived = new Set(ctx?.get?.('workspaces')?.list?.getSnapshot?.()?.archivedSessionIds ?? [])
+								const others = (Array.isArray(snap?.ids) ? snap.ids : []).filter((id) => !targetSet.has(id) && byId[id] !== undefined && !curArchived.has(id))
+								const cwd = byId[activeTarget]?.cwd
+								const replacement = others.find((id) => byId[id].blank !== true && cwd !== undefined && byId[id].cwd === cwd)
+									?? others.find((id) => byId[id].blank !== true)
+									?? others[0]
+								if (replacement !== undefined) {
+									try { ctx?.get?.('uiWorkspace')?.openSession?.(replacement) } catch {}
+								}
+							}
+						}
+						for (const id of targetIds) {
+							try {
+								const res = await clientMethod.call(wsSvc, id)
+								if (res === undefined || res?.ok !== false) succeeded++
+								else nextRowErrors.set(id, String(res?.error?.message ?? translate('bulk.rowFailed')))
+							} catch (err) {
+								nextRowErrors.set(id, err instanceof Error ? err.message : String(err))
+							}
+						}
+					} else {
+						const payload = await requestBatchArchive(targetIds, archived)
+						succeeded = Number(payload?.succeeded) || 0
+						for (const item of Array.isArray(payload?.results) ? payload.results : []) {
+							if (item?.ok !== true && typeof item?.sessionId === 'string') {
+								nextRowErrors.set(item.sessionId, String(item.message ?? translate('bulk.rowFailed')))
+							}
+						}
+					}
+					return { succeeded, nextRowErrors }
+				}
+
+				run().then(({ succeeded, nextRowErrors }) => {
+					if (!mountedRef.current) return
+					setSelected((prev) => {
+						const next = new Set(prev)
+						for (const id of targetIds) if (!nextRowErrors.has(id)) next.delete(id)
+						return next
+					})
+					setRowErrors(nextRowErrors)
+					setSummary({
+						kind: archived ? 'archive' : 'unarchive',
+						succeeded,
+						failed: nextRowErrors.size,
+					})
+					setBusyAction(null)
+				}).catch((reason) => {
+					if (!mountedRef.current) return
+					setBusyAction(null)
+					setError(reason instanceof Error ? reason.message : String(reason))
+				})
+			}
+
+			const runExport = () => {
+				const ids = eligibleSelectedIds
+				if (ids.length === 0 || busy) return
+				const titles = {}
+				for (const id of ids) {
+					const r = rowById.get(id)
+					if (r !== undefined) titles[id] = r.displayTitle
+				}
+				setBusyAction('export')
+				setConfirming(false)
+				setError(null)
+				setSummary(null)
+				requestExportSessions(ids, exportCleanQa ? 'qa' : 'full', titles)
+					.then((payload) => {
+						if (!mountedRef.current) return
+						const files = Array.isArray(payload?.files) ? payload.files : []
+						const nextRowErrors = new Map()
+						for (const err of Array.isArray(payload?.errors) ? payload.errors : []) {
+							if (typeof err?.sessionId === 'string') nextRowErrors.set(err.sessionId, String(err.message ?? translate('settings.exportFailed')))
+						}
+						if (files.length === 1) {
+							triggerDownload(files[0].markdown, files[0].filename, 'text/markdown;charset=utf-8')
+						} else if (files.length > 1) {
+							const d = new Date()
+							const pad = (n) => String(n).padStart(2, '0')
+							const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`
+							const zipBytes = buildZipBytes(files.map((f) => ({ filename: f.filename, content: f.markdown })))
+							triggerDownload(zipBytes, `deepseek-sessions-${stamp}.zip`, 'application/zip')
+						}
+						setRowErrors(nextRowErrors)
+						setSummary({
+							kind: 'export',
+							succeeded: files.length,
+							failed: nextRowErrors.size,
+						})
+						setBusyAction(null)
+					})
+					.catch((reason) => {
+						if (!mountedRef.current) return
+						setBusyAction(null)
+						setError(reason instanceof Error ? reason.message : String(reason))
+					})
+			}
+
+			const runCleanSnapshots = (targetIds = null) => {
+				if (busy) return
+				if (targetIds === null && stats.totalSnapshotBytes === 0 && stats.snapshotSessionCount === 0) return
+				if (Array.isArray(targetIds) && targetIds.length === 0) return
+				setBusyAction('snapshots')
+				setSnapError(null)
+				setSnapNotice(null)
+				setError(null)
+				requestCleanSnapshots(targetIds)
+					.then((payload) => {
+						if (!mountedRef.current) return
+						const cleaned = Number(payload?.cleaned) || 0
+						const skipped = Number(payload?.skipped) || 0
+						const freedBytes = Number.isFinite(payload?.freedBytes) ? payload.freedBytes : 0
+						if (Array.isArray(targetIds)) {
+							setSummary({ kind: 'snapshots', succeeded: cleaned, failed: skipped, freedBytes })
+						} else {
+							setSnapNotice({ cleaned, skipped, freedBytes })
+						}
+						setSnapConfirming(false)
+						setBusyAction(null)
+						loadHostData(true)
+					})
+					.catch((reason) => {
+						if (!mountedRef.current) return
+						setBusyAction(null)
+						setSnapConfirming(false)
+						const msg = reason instanceof Error ? reason.message : String(reason)
+						if (Array.isArray(targetIds)) setError(msg)
+						else setSnapError(msg)
+					})
+			}
+
 			const runOrphanSweep = () => {
 				if (busy || stats.sweepableOrphanCount === 0) return
-				setSweepingOrphans(true)
+				setBusyAction('orphans')
 				setOrphanError(null)
 				setOrphanNotice(null)
 				requestSweepOrphans()
@@ -867,15 +1289,46 @@ window.__ModuleLoader__.load({
 						const freedBytes = Number.isFinite(payload?.freedBytes) ? payload.freedBytes : 0
 						setOrphanNotice({ swept, skipped, freedBytes })
 						setOrphanConfirming(false)
-						setSweepingOrphans(false)
+						setBusyAction(null)
 						loadHostData(true)
 					})
 					.catch((reason) => {
 						if (!mountedRef.current) return
-						setSweepingOrphans(false)
+						setBusyAction(null)
 						setOrphanConfirming(false)
 						setOrphanError(reason instanceof Error ? reason.message : String(reason))
 					})
+			}
+
+			const runRemoveWorkspace = (workspaceId, title) => {
+				if (busy) return
+				setBusyAction('workspace')
+				setWsNotice(null)
+				setHostError(null)
+				const wsSvc = ctx?.get?.('workspaces')
+				const op = typeof wsSvc?.delete === 'function'
+					? wsSvc.delete(workspaceId).then((res) => {
+						if (res?.ok === false) throw new Error(String(res?.error?.message ?? translate('settings.ws.removeFailed')))
+					})
+					: requestDeleteWorkspace(workspaceId)
+				op.then(() => {
+					if (!mountedRef.current) return
+					setRemovedWsIds((prev) => {
+						const next = new Set(prev)
+						next.add(workspaceId)
+						return next
+					})
+					if (workspaceFilter === workspaceId) setWorkspaceFilter('all')
+					setRemovingWsId(null)
+					setWsNotice(translate('settings.ws.removedOk', { title }))
+					setBusyAction(null)
+					loadHostData(true)
+				}).catch((reason) => {
+					if (!mountedRef.current) return
+					setRemovingWsId(null)
+					setBusyAction(null)
+					setHostError(reason instanceof Error ? reason.message : String(reason))
+				})
 			}
 
 			const filterButtons = [
@@ -891,14 +1344,38 @@ window.__ModuleLoader__.load({
 			const totalSizeText = stats.hasTotalBytes
 				? formatBytes(stats.totalBytes)
 				: (loadingHost ? translate('settings.loading') : '—')
-			const totalDetailText = stats.hasTotalBytes
-				? (stats.attachedSubagentCount > 0 || stats.orphanCount > 0
-					? translate('settings.storageSubWithChildren', {
+			let totalDetailText = translate('settings.storageSub', { sessions: survivingRows.length })
+			if (stats.hasTotalBytes) {
+				if (stats.totalSnapshotBytes > 0) {
+					totalDetailText = translate('settings.storageSubWithSnapshots', {
+						logs: formatBytes(stats.totalLogBytes),
+						snapshots: formatBytes(stats.totalSnapshotBytes),
+					})
+				} else if (stats.attachedSubagentCount > 0 || stats.orphanCount > 0) {
+					totalDetailText = translate('settings.storageSubWithChildren', {
 						sessions: survivingRows.length,
 						subagents: stats.attachedSubagentCount + stats.orphanCount,
 					})
-					: translate('settings.storageSub', { sessions: survivingRows.length }))
-				: translate('settings.storageSub', { sessions: survivingRows.length })
+				}
+			}
+
+			const hasSnapshots = stats.snapshotSessionCount > 0 || stats.totalSnapshotBytes > 0
+			const snapStatusText = !stats.hasTotalBytes && loadingHost
+				? translate('settings.snapshots.checking')
+				: hasSnapshots
+					? translate('settings.snapshots.found', {
+						count: stats.snapshotSessionCount,
+						size: formatBytes(stats.totalSnapshotBytes) || '0 B',
+					})
+					: translate('settings.snapshots.none')
+
+			let snapNoticeText = null
+			if (snapNotice !== null) {
+				const freedText = snapNotice.freedBytes > 0 ? formatBytes(snapNotice.freedBytes) : '0 B'
+				snapNoticeText = snapNotice.skipped > 0
+					? translate('settings.snapshots.resultPartial', { cleaned: snapNotice.cleaned, skipped: snapNotice.skipped, size: freedText })
+					: translate('settings.snapshots.resultOk', { cleaned: snapNotice.cleaned, size: freedText })
+			}
 
 			let orphanStatusText
 			if (!stats.hasTotalBytes && loadingHost) {
@@ -907,11 +1384,11 @@ window.__ModuleLoader__.load({
 				orphanStatusText = translate('settings.orphans.none')
 			} else {
 				const sizePart = stats.orphanBytes > 0 ? formatBytes(stats.orphanBytes) : '0 B'
-				orphanStatusText = stats.orphanSqliteCount > 0
+				orphanStatusText = stats.orphanNonDeletableCount > 0
 					? translate('settings.orphans.foundWithSqlite', {
 						count: stats.orphanCount,
 						size: sizePart,
-						sqlite: stats.orphanSqliteCount,
+						sqlite: stats.orphanNonDeletableCount,
 					})
 					: translate('settings.orphans.found', { count: stats.orphanCount, size: sizePart })
 			}
@@ -932,8 +1409,37 @@ window.__ModuleLoader__.load({
 				}
 			}
 
+			let summaryText = null
+			if (summary !== null && !busy) {
+				if (summary.kind === 'delete') {
+					summaryText = summary.failed > 0
+						? translate('bulk.resultPartial', { succeeded: summary.succeeded, failed: summary.failed })
+						: (Number.isFinite(summary.freedBytes) && summary.freedBytes > 0
+							? translate('bulk.resultAllOkSize', { succeeded: summary.succeeded, size: formatBytes(summary.freedBytes) })
+							: translate('bulk.resultAllOk', { succeeded: summary.succeeded }))
+				} else if (summary.kind === 'archive') {
+					summaryText = summary.failed > 0
+						? translate('settings.batchArchivePartial', { succeeded: summary.succeeded, failed: summary.failed })
+						: translate('settings.batchArchiveOk', { succeeded: summary.succeeded })
+				} else if (summary.kind === 'unarchive') {
+					summaryText = summary.failed > 0
+						? translate('settings.batchUnarchivePartial', { succeeded: summary.succeeded, failed: summary.failed })
+						: translate('settings.batchUnarchiveOk', { succeeded: summary.succeeded })
+				} else if (summary.kind === 'export') {
+					summaryText = summary.failed > 0
+						? translate('settings.exportPartial', { succeeded: summary.succeeded, failed: summary.failed })
+						: translate('settings.exportOk', { succeeded: summary.succeeded })
+				} else if (summary.kind === 'snapshots') {
+					const freed = summary.freedBytes > 0 ? formatBytes(summary.freedBytes) : '0 B'
+					summaryText = translate('settings.snapshots.resultOk', { cleaned: summary.succeeded, size: freed })
+				}
+			}
+
+			const maxWsBytes = workspaceRanking.reduce((m, w) => Math.max(m, w.bytes), 0)
+			const visibleRanking = showAllWorkspaces ? workspaceRanking : workspaceRanking.slice(0, 5)
+
 			return h('div', { className: 'dshsessionstudio-settings' },
-				// Header row matching DSH native Settings sections
+				// Header row
 				h('div', { className: 'dshsessionstudio-settings-head' },
 					h('h2', { className: 'dshsessionstudio-settings-title' }, translate('settings.title')),
 					h(PurgeButton, {
@@ -941,13 +1447,18 @@ window.__ModuleLoader__.load({
 						onClick: () => {
 							setOrphanNotice(null)
 							setOrphanError(null)
+							setSnapNotice(null)
+							setSnapError(null)
+							setWsNotice(null)
+							setOrphanConfirming(false)
+							setSnapConfirming(false)
 							loadHostData(true)
 						},
 					}, loadingHost ? translate('settings.refreshing') : translate('settings.refresh'))),
 
 				hostError !== null && h('div', { className: 'dshsessionstudio-error', role: 'alert' }, hostError),
 
-				// Card 1: Storage usage overview
+				// Card 1: Storage overview
 				h('section', { className: 'dshsessionstudio-card', 'aria-label': translate('settings.storageTitle') },
 					h('div', { className: 'dshsessionstudio-stats-grid' },
 						h('div', { className: 'dshsessionstudio-stat-cell' },
@@ -969,8 +1480,41 @@ window.__ModuleLoader__.load({
 									? translate('bulk.selectedCount', { count: selectedCount })
 									: translate('settings.selectedNone'))))),
 
-				// Card 2: One-click orphan subagent sweep
-				h('section', { className: 'dshsessionstudio-card', 'aria-label': translate('settings.orphans.title') },
+				// Card 2: Quick space slimming (Rewind snapshots + Orphan subagents)
+				h('section', { className: 'dshsessionstudio-card dshsessionstudio-card-stack', 'aria-label': translate('settings.slimTitle') },
+					// Row A: Rewind snapshot slimming (keep chat logs!)
+					h('div', { className: 'dshsessionstudio-card-row' },
+						h('div', { className: 'dshsessionstudio-card-copy' },
+							h('div', { className: 'dshsessionstudio-card-title' }, translate('settings.snapshots.title')),
+							h('div', { className: 'dshsessionstudio-card-desc' }, translate('settings.snapshots.desc')),
+							h('div', {
+								className: hasSnapshots ? 'dshsessionstudio-orphan-status dshsessionstudio-orphan-status-found' : 'dshsessionstudio-orphan-status',
+							}, snapStatusText)),
+						h('div', { className: 'dshsessionstudio-card-actions' },
+							snapConfirming
+								? h(Fragment, null,
+									h(PurgeButton, { disabled: busy, onClick: () => setSnapConfirming(false) }, translate('cancel')),
+									h(PurgeButton, {
+										danger: true,
+										disabled: busy || !hasSnapshots,
+										onClick: () => runCleanSnapshots(null),
+									}, translate('settings.snapshots.confirmAction')))
+								: h(PurgeButton, {
+									disabled: busy || !hasSnapshots,
+									onClick: () => { setSnapConfirming(true); setSnapError(null); setSnapNotice(null) },
+								}, hasSnapshots
+									? translate('settings.snapshots.action', { size: formatBytes(stats.totalSnapshotBytes) || '0 B' })
+									: translate('settings.snapshots.idle')))),
+					busyAction === 'snapshots' && h('div', { className: 'dshsessionstudio-status', role: 'status' }, translate('settings.snapshots.pending')),
+					snapNoticeText !== null && busyAction !== 'snapshots' && h('div', {
+						className: snapNotice.skipped > 0 ? 'dshsessionstudio-bulk-result-warn' : 'dshsessionstudio-bulk-result-ok',
+						role: 'status',
+					}, snapNoticeText),
+					snapError !== null && h('div', { className: 'dshsessionstudio-error', role: 'alert' }, snapError),
+
+					h('div', { className: 'dshsessionstudio-card-divider', role: 'separator' }),
+
+					// Row B: Orphan subagent cleanup
 					h('div', { className: 'dshsessionstudio-card-row' },
 						h('div', { className: 'dshsessionstudio-card-copy' },
 							h('div', { className: 'dshsessionstudio-card-title' }, translate('settings.orphans.title')),
@@ -994,20 +1538,85 @@ window.__ModuleLoader__.load({
 								}, stats.sweepableOrphanCount > 0
 									? translate('settings.orphans.sweepAction', { count: stats.sweepableOrphanCount })
 									: translate('settings.orphans.sweepIdle')))),
-					sweepingOrphans && h('div', { className: 'dshsessionstudio-status', role: 'status' }, translate('settings.orphans.pending')),
-					orphanNoticeText !== null && !sweepingOrphans && h('div', {
+					busyAction === 'orphans' && h('div', { className: 'dshsessionstudio-status', role: 'status' }, translate('settings.orphans.pending')),
+					orphanNoticeText !== null && busyAction !== 'orphans' && h('div', {
 						className: orphanNotice.skipped > 0 ? 'dshsessionstudio-bulk-result-warn' : 'dshsessionstudio-bulk-result-ok',
 						role: 'status',
 					}, orphanNoticeText),
 					orphanError !== null && h('div', { className: 'dshsessionstudio-error', role: 'alert' }, orphanError)),
 
-				// Card 3: Bulk permanent-delete management list
+				// Card 3: Workspace storage ranking & missing-folder health check
+				workspaceRanking.length > 0 && h('section', { className: 'dshsessionstudio-card dshsessionstudio-card-stack', 'aria-label': translate('settings.ws.title') },
+					h('div', { className: 'dshsessionstudio-card-copy' },
+						h('div', { className: 'dshsessionstudio-card-title' }, translate('settings.ws.title')),
+						h('div', { className: 'dshsessionstudio-card-desc' },
+							stats.missingWorkspaceCount > 0
+								? translate('settings.ws.descMissing', { count: stats.missingWorkspaceCount })
+								: translate('settings.ws.desc'))),
+					h('div', { className: 'dshsessionstudio-ws-list', role: 'list' },
+						visibleRanking.map((ws) => {
+							const active = activeWorkspaceFilter === ws.workspaceId
+							const pct = maxWsBytes > 0 ? Math.max(2, Math.round((ws.bytes / maxWsBytes) * 100)) : 0
+							return h('div', {
+								key: ws.workspaceId,
+								role: 'listitem',
+								className: active ? 'dshsessionstudio-ws-row dshsessionstudio-ws-row-active' : 'dshsessionstudio-ws-row',
+								onClick: () => {
+									if (ws.count > 0) {
+										setWorkspaceFilter(active ? 'all' : ws.workspaceId)
+										lastAnchorRef.current = null
+									}
+								},
+							},
+								h('div', { className: 'dshsessionstudio-ws-main' },
+									h('div', { className: 'dshsessionstudio-ws-top' },
+										h('span', { className: 'dshsessionstudio-ws-name' }, ws.title),
+										!ws.pathExists && h('span', { className: 'dshsessionstudio-badge dshsessionstudio-badge-warn' }, translate('settings.ws.missingBadge')),
+										h('span', { className: 'dshsessionstudio-ws-meta' },
+											`${translate('settings.ws.sessionCount', { count: ws.count })}${ws.bytes > 0 ? ` · ${formatBytes(ws.bytes)}` : ''}`)),
+									ws.bytes > 0 && h('div', { className: 'dshsessionstudio-ws-bar-track', 'aria-hidden': 'true' },
+										h('div', { className: 'dshsessionstudio-ws-bar-fill', style: { width: `${pct}%` } }))),
+								!ws.pathExists && h('div', {
+									className: 'dshsessionstudio-ws-actions',
+									onClick: (event) => event.stopPropagation(),
+								},
+									removingWsId === ws.workspaceId
+										? h(Fragment, null,
+											h('button', {
+												type: 'button',
+												className: 'dshsessionstudio-mini-btn',
+												disabled: busy,
+												onClick: () => setRemovingWsId(null),
+											}, translate('cancel')),
+											h('button', {
+												type: 'button',
+												className: 'dshsessionstudio-mini-btn dshsessionstudio-mini-btn-danger',
+												disabled: busy,
+												onClick: () => runRemoveWorkspace(ws.workspaceId, ws.title),
+											}, translate('settings.ws.confirmRemove')))
+										: h('button', {
+											type: 'button',
+											className: 'dshsessionstudio-mini-btn dshsessionstudio-mini-btn-danger',
+											disabled: busy,
+											onClick: () => setRemovingWsId(ws.workspaceId),
+										}, translate('settings.ws.removeAction'))))
+						})),
+					workspaceRanking.length > 5 && h('button', {
+						type: 'button',
+						className: 'dshsessionstudio-link-btn dshsessionstudio-link-muted',
+						onClick: () => setShowAllWorkspaces((v) => !v),
+					}, showAllWorkspaces
+						? translate('settings.ws.collapse')
+						: translate('settings.ws.expandAll', { count: workspaceRanking.length })),
+					wsNotice !== null && h('div', { className: 'dshsessionstudio-bulk-result-ok', role: 'status' }, wsNotice)),
+
+				// Card 4: Session organizer (Archive / Export / Slim Snapshots / Permanent Delete)
 				h('section', { className: 'dshsessionstudio-card dshsessionstudio-card-stack', 'aria-label': translate('bulk.title') },
 					h('div', { className: 'dshsessionstudio-card-copy' },
 						h('div', { className: 'dshsessionstudio-card-title' }, translate('bulk.title')),
 						h('div', { className: 'dshsessionstudio-card-desc' }, translate('bulk.desc'))),
 
-					// Filter pills + workspace selector + search + sort toggle
+					// Filter pills + quick filters + workspace selector + search + sort toggle
 					h('div', { className: 'dshsessionstudio-bulk-controls' },
 						h('div', { className: 'dshsessionstudio-bulk-filter-row' },
 							h('div', { className: 'dshsessionstudio-bulk-filters', role: 'tablist' },
@@ -1032,6 +1641,21 @@ window.__ModuleLoader__.load({
 								h('option', { value: 'all' }, translate('settings.allWorkspaces', { count: survivingRows.length })),
 								workspaces.map((ws) => h('option', { key: ws.workspaceId, value: ws.workspaceId },
 									`${ws.title} (${ws.count})`)))),
+						h('div', { className: 'dshsessionstudio-quick-filters' },
+							h('button', {
+								type: 'button',
+								'aria-pressed': quickStale ? 'true' : 'false',
+								className: quickStale ? 'dshsessionstudio-chip dshsessionstudio-chip-active' : 'dshsessionstudio-chip',
+								disabled: busy,
+								onClick: () => { setQuickStale((v) => !v); lastAnchorRef.current = null },
+							}, `${translate('settings.quick.stale30d')} (${counts.stale})`),
+							h('button', {
+								type: 'button',
+								'aria-pressed': quickTiny ? 'true' : 'false',
+								className: quickTiny ? 'dshsessionstudio-chip dshsessionstudio-chip-active' : 'dshsessionstudio-chip',
+								disabled: busy,
+								onClick: () => { setQuickTiny((v) => !v); lastAnchorRef.current = null },
+							}, `${translate('settings.quick.tiny')} (${counts.tiny})`)),
 						h('div', { className: 'dshsessionstudio-bulk-search-row' },
 							h('input', {
 								type: 'search',
@@ -1076,7 +1700,7 @@ window.__ModuleLoader__.load({
 						h('span', { className: 'dshsessionstudio-bulk-meta' },
 							`${translate('bulk.selectedCount', { count: selectedCount })}${sizeHint}${capHint}`)),
 
-					// Scrollable session list with right-aligned disk size column
+					// Scrollable session list with right-aligned size & quick preview button
 					h('div', { className: 'dshsessionstudio-bulk-list', role: 'list' },
 						visibleRows.length === 0
 							? h('div', { className: 'dshsessionstudio-bulk-empty' }, translate('bulk.empty'))
@@ -1088,11 +1712,12 @@ window.__ModuleLoader__.load({
 									row.workspaceTitle,
 									formatShortDate(row.updatedAt),
 									row.childCount > 0 ? translate('settings.subagentBadge', { count: row.childCount }) : '',
+									row.snapshotBytes > 0 ? translate('settings.snapshotBadge', { size: formatBytes(row.snapshotBytes) }) : '',
 								].filter((s) => s !== '')
 								const sizeLabel = formatBytes(row.sizeBytes)
 								const disabledTitle = row.running
 									? translate('bulk.runningTooltip')
-									: row.sqlite ? translate('bulk.sqliteTooltip') : undefined
+									: !row.deletable ? translate('bulk.sqliteTooltip') : undefined
 								return h('div', {
 									key: row.sessionId,
 									role: 'listitem',
@@ -1118,30 +1743,50 @@ window.__ModuleLoader__.load({
 											h('span', { className: 'dshsessionstudio-bulk-row-title' }, row.displayTitle),
 											row.running && h('span', { className: 'dshsessionstudio-badge dshsessionstudio-badge-warn' }, translate('bulk.badge.running')),
 											row.archived && h('span', { className: 'dshsessionstudio-badge' }, translate('bulk.badge.archived')),
-											row.sqlite && h('span', { className: 'dshsessionstudio-badge dshsessionstudio-badge-warn' }, translate('bulk.badge.sqlite'))),
+											row.sqlite && !row.deletable && h('span', { className: 'dshsessionstudio-badge dshsessionstudio-badge-warn' }, translate('bulk.badge.sqlite'))),
 										subParts.length > 0 && h('div', { className: 'dshsessionstudio-bulk-row-sub' }, subParts.join(' · ')),
 										rowErr !== undefined && h('div', { className: 'dshsessionstudio-bulk-row-err', role: 'alert' }, rowErr)),
-									sizeLabel !== '' && h('span', { className: 'dshsessionstudio-bulk-row-size' }, sizeLabel))
+									h('div', { className: 'dshsessionstudio-bulk-row-right' },
+										sizeLabel !== '' && h('span', { className: 'dshsessionstudio-bulk-row-size' }, sizeLabel),
+										h('button', {
+											type: 'button',
+											className: 'dshsessionstudio-mini-btn',
+											disabled: busy || row.archived,
+											title: row.archived ? translate('settings.previewArchivedHint') : translate('settings.previewHint'),
+											onClick: (event) => openSessionPreview(row, event),
+										}, translate('settings.preview'))))
 							})),
 
-					// Inline confirmation warning banner
+					// Export option toggle
+					h('label', { className: 'dshsessionstudio-export-opt' },
+						h('input', {
+							type: 'checkbox',
+							checked: exportCleanQa,
+							disabled: busy,
+							onChange: (event) => setExportCleanQa(event.target.checked),
+						}),
+						h('span', null, translate('settings.exportQaOnly'))),
+
+					// Inline confirmation warning banner (for permanent delete)
 					confirming && h('div', { className: 'dshsessionstudio-bulk-confirm-banner', role: 'alert' },
 						translate('bulk.confirmWarn', { count: selectedCount })),
 
 					// Progress / outcome / error banners
-					deleting && h('div', { className: 'dshsessionstudio-status', role: 'status' },
+					busyAction === 'delete' && h('div', { className: 'dshsessionstudio-status', role: 'status' },
 						translate('bulk.pending', { count: selectedCount })),
-					summary !== null && !deleting && h('div', {
+					busyAction === 'archive' && h('div', { className: 'dshsessionstudio-status', role: 'status' },
+						translate('settings.archivingPending')),
+					busyAction === 'unarchive' && h('div', { className: 'dshsessionstudio-status', role: 'status' },
+						translate('settings.unarchivingPending')),
+					busyAction === 'export' && h('div', { className: 'dshsessionstudio-status', role: 'status' },
+						translate('settings.exportPending')),
+					summaryText !== null && h('div', {
 						className: summary.failed > 0 ? 'dshsessionstudio-bulk-result-warn' : 'dshsessionstudio-bulk-result-ok',
 						role: 'status',
-					}, summary.failed > 0
-						? translate('bulk.resultPartial', { succeeded: summary.succeeded, failed: summary.failed })
-						: (Number.isFinite(summary.freedBytes) && summary.freedBytes > 0
-							? translate('bulk.resultAllOkSize', { succeeded: summary.succeeded, size: formatBytes(summary.freedBytes) })
-							: translate('bulk.resultAllOk', { succeeded: summary.succeeded }))),
+					}, summaryText),
 					error !== null && h('div', { className: 'dshsessionstudio-error', role: 'alert' }, error),
 
-					// Bottom action bar inside Card 3
+					// Bottom action bar inside Card 4
 					h('div', { className: 'dshsessionstudio-card-footer' },
 						confirming
 							? h(Fragment, null,
@@ -1149,12 +1794,41 @@ window.__ModuleLoader__.load({
 								h(PurgeButton, { danger: true, disabled: busy || selectedCount === 0, onClick: runBulkDelete },
 									translate('bulk.confirmAction', { count: selectedCount })))
 							: h(Fragment, null,
-								h(PurgeButton, { disabled: busy || selectedCount === 0, onClick: clearSelection }, translate('settings.clearSelection')),
+								h(PurgeButton, { disabled: busy || selectedCount === 0, onClick: runExport },
+									translate('settings.exportAction', { count: selectedCount })),
+								selectedActiveIds.length > 0 && h(PurgeButton, {
+									disabled: busy,
+									onClick: () => runBatchArchive(true),
+								}, translate('settings.archiveSelected', { count: selectedActiveIds.length })),
+								selectedArchivedIds.length > 0 && h(PurgeButton, {
+									disabled: busy,
+									onClick: () => runBatchArchive(false),
+								}, translate('settings.unarchiveSelected', { count: selectedArchivedIds.length })),
+								selectedSnapshotIds.length > 0 && h(PurgeButton, {
+									disabled: busy,
+									onClick: () => runCleanSnapshots(selectedSnapshotIds),
+								}, translate('settings.cleanSelectedSnapshots', { size: formatBytes(selectedSnapshotBytes) || '0 B' })),
 								h(PurgeButton, {
 									danger: true,
 									disabled: busy || selectedCount === 0,
 									onClick: () => { setConfirming(true); setError(null) },
-								}, translate('bulk.deleteSelected', { count: selectedCount }))))))
+								}, translate('bulk.deleteSelected', { count: selectedCount }))))),
+
+				// Card 5: Sidebar workspace auto-order preference toggle
+				h('section', { className: 'dshsessionstudio-card', 'aria-label': translate('settings.orderPref.title') },
+					h('div', { className: 'dshsessionstudio-card-row' },
+						h('div', { className: 'dshsessionstudio-card-copy' },
+							h('div', { className: 'dshsessionstudio-card-title' }, translate('settings.orderPref.title')),
+							h('div', { className: 'dshsessionstudio-card-desc' }, translate('settings.orderPref.desc'))),
+						h('button', {
+							type: 'button',
+							role: 'switch',
+							'aria-checked': autoOrderEnabled ? 'true' : 'false',
+							'aria-label': translate('settings.orderPref.title'),
+							className: autoOrderEnabled ? 'dshsessionstudio-switch dshsessionstudio-switch-on' : 'dshsessionstudio-switch',
+							disabled: busy,
+							onClick: toggleAutoOrder,
+						}, h('span', { className: 'dshsessionstudio-switch-thumb' })))))
 		}
 
 		/**
@@ -1420,7 +2094,91 @@ window.__ModuleLoader__.load({
 }
 .dshsessionstudio-card-footer {
   display: flex; align-items: center; justify-content: flex-end; gap: 8px;
-  padding-top: 4px;
+  flex-wrap: wrap; padding-top: 4px;
+}
+.dshsessionstudio-card-divider {
+  height: 0.5px; background: var(--dsw-alias-border-l2); margin: 2px 0;
+}
+.dshsessionstudio-quick-filters {
+  display: flex; flex-wrap: wrap; gap: 6px;
+}
+.dshsessionstudio-ws-list {
+  display: flex; flex-direction: column; gap: 6px;
+}
+.dshsessionstudio-ws-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 10px; border-radius: var(--dsw-radius-sm, 8px); cursor: pointer;
+}
+.dshsessionstudio-ws-row:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dshsessionstudio-ws-row-active {
+  background: var(--dsw-alias-interactive-bg-hover);
+  box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2);
+}
+.dshsessionstudio-ws-main {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px;
+}
+.dshsessionstudio-ws-top {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.dshsessionstudio-ws-name {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary);
+}
+.dshsessionstudio-ws-meta {
+  flex: none; font-size: 12px; line-height: 18px;
+  font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary);
+}
+.dshsessionstudio-ws-bar-track {
+  height: 4px; border-radius: 2px; overflow: hidden;
+  background: var(--dsw-alias-border-l2, rgba(128,128,128,0.18));
+}
+.dshsessionstudio-ws-bar-fill {
+  height: 100%; border-radius: 2px;
+  background: var(--dsw-alias-label-secondary, currentColor);
+  opacity: 0.65;
+}
+.dshsessionstudio-ws-actions {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+}
+.dshsessionstudio-bulk-row-right {
+  flex: none; display: inline-flex; align-items: center; gap: 8px;
+}
+.dshsessionstudio-mini-btn {
+  box-sizing: border-box; height: 24px; padding: 0 8px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: transparent; cursor: pointer; font-size: 11px; line-height: 16px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dshsessionstudio-mini-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.dshsessionstudio-mini-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.dshsessionstudio-mini-btn-danger:not(:disabled) { color: var(--dsw-alias-state-error-primary); }
+.dshsessionstudio-export-opt {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary);
+  user-select: none;
+}
+.dshsessionstudio-switch {
+  position: relative; flex: none; width: 40px; height: 22px; padding: 2px;
+  border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.25));
+  cursor: pointer; transition: background 0.15s ease;
+}
+.dshsessionstudio-switch-on {
+  background: var(--dsw-alias-label-primary, #3b82f6);
+  border-color: transparent;
+}
+.dshsessionstudio-switch:disabled { opacity: 0.4; cursor: not-allowed; }
+.dshsessionstudio-switch-thumb {
+  display: block; width: 16px; height: 16px; border-radius: 50%;
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  transition: transform 0.15s ease;
+}
+.dshsessionstudio-switch-on .dshsessionstudio-switch-thumb {
+  transform: translateX(18px);
 }
 .dshsessionstudio-stats-grid {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
@@ -1596,17 +2354,30 @@ window.__ModuleLoader__.load({
 				'settings.storageTitle': '总占用空间',
 				'settings.storageSub': '共 {sessions} 个会话',
 				'settings.storageSubWithChildren': '共 {sessions} 个会话（另含 {subagents} 个子对话）',
+				'settings.storageSubWithSnapshots': '对话记录 {logs} · 回退快照 {snapshots}',
 				'settings.countsTitle': '未归档 / 已归档',
 				'settings.countsSub': '侧边栏主会话统计',
 				'settings.selectedTitle': '已选预计释放',
 				'settings.selectedShort': '{count} 个',
 				'settings.selectedNone': '尚未勾选会话',
+				'settings.slimTitle': '空间瘦身',
+				'settings.snapshots.title': '清理文件回退快照（保留聊天记录）',
+				'settings.snapshots.desc': '仅删除对话回退留下的大体积文件备份，所有聊天记录原封不动保留。',
+				'settings.snapshots.checking': '正在统计回退快照…',
+				'settings.snapshots.none': '当前没有回退快照',
+				'settings.snapshots.found': '共 {count} 个会话留有回退快照，合计占 {size}',
+				'settings.snapshots.action': '一键瘦身（{size}）',
+				'settings.snapshots.idle': '无需清理',
+				'settings.snapshots.confirmAction': '确认清理快照',
+				'settings.snapshots.pending': '正在清理回退快照…',
+				'settings.snapshots.resultOk': '已清理 {cleaned} 个回退快照，释放约 {size}，聊天记录均已保留。',
+				'settings.snapshots.resultPartial': '已清理 {cleaned} 个回退快照（释放约 {size}），跳过 {skipped} 个运行中会话。',
 				'settings.orphans.title': '残留子对话清理',
 				'settings.orphans.desc': '原对话已删除但仍残留在硬盘里的子对话（侧边栏不可见），清理可安全释放空间。',
 				'settings.orphans.checking': '正在检查残留子对话…',
 				'settings.orphans.none': '当前没有残留子对话',
 				'settings.orphans.found': '发现 {count} 个残留子对话，共占 {size}',
-				'settings.orphans.foundWithSqlite': '发现 {count} 个残留子对话（共 {size}，其中 {sqlite} 个为数据库存储暂不支持直接清理）',
+				'settings.orphans.foundWithSqlite': '发现 {count} 个残留子对话（共 {size}，其中 {sqlite} 个暂无法自动清理）',
 				'settings.orphans.sweepAction': '一键清理（{count}）',
 				'settings.orphans.sweepIdle': '无需清理',
 				'settings.orphans.confirmAction': '确认清理（{count}）',
@@ -1614,8 +2385,21 @@ window.__ModuleLoader__.load({
 				'settings.orphans.resultNone': '当前没有可清理的残留子对话。',
 				'settings.orphans.resultOk': '已清理 {swept} 个残留子对话。',
 				'settings.orphans.resultOkSize': '已清理 {swept} 个残留子对话，释放约 {size}。',
-				'settings.orphans.resultPartial': '已清理 {swept} 个残留子对话，跳过 {skipped} 个（可能仍在运行或为数据库存储）。',
-				'settings.orphans.resultPartialSize': '已清理 {swept} 个残留子对话（释放约 {size}），跳过 {skipped} 个（可能仍在运行或为数据库存储）。',
+				'settings.orphans.resultPartial': '已清理 {swept} 个残留子对话，跳过 {skipped} 个（可能仍在运行）。',
+				'settings.orphans.resultPartialSize': '已清理 {swept} 个残留子对话（释放约 {size}），跳过 {skipped} 个。',
+				'settings.ws.title': '按工作区空间排行',
+				'settings.ws.desc': '点击任意工作区可快速筛选其下的对话。',
+				'settings.ws.descMissing': '发现 {count} 个本地目录已不存在的失效工作区；点击任意工作区可筛选其下的对话。',
+				'settings.ws.sessionCount': '{count} 个会话',
+				'settings.ws.missingBadge': '目录已不存在',
+				'settings.ws.removeAction': '移除失效工作区',
+				'settings.ws.confirmRemove': '确认移除',
+				'settings.ws.removedOk': '已移除失效工作区“{title}”。',
+				'settings.ws.removeFailed': '移除工作区失败',
+				'settings.ws.expandAll': '展开全部 {count} 个工作区',
+				'settings.ws.collapse': '收起工作区列表',
+				'settings.quick.stale30d': '超 30 天未动',
+				'settings.quick.tiny': '几乎空白',
 				'settings.workspaceFilterLabel': '按工作区筛选',
 				'settings.allWorkspaces': '全部工作区（{count}）',
 				'settings.sortLabel': '排序方式',
@@ -1623,8 +2407,29 @@ window.__ModuleLoader__.load({
 				'settings.sortSize': '按大小',
 				'settings.clearSelection': '清空已选',
 				'settings.subagentBadge': '含 {count} 个子对话',
-				'bulk.title': '批量永久删除会话',
-				'bulk.desc': '勾选要彻底清除的会话。删除后对话记录、下属子对话、缓存与文件快照无法恢复。',
+				'settings.snapshotBadge': '含快照 {size}',
+				'settings.preview': '查看',
+				'settings.previewHint': '关闭设置并打开这条对话查看内容',
+				'settings.previewArchivedHint': '已归档会话请先取消归档后再打开查看',
+				'settings.exportQaOnly': '导出笔记时仅保留问答（自动过滤思考过程与工具调用细节）',
+				'settings.exportAction': '导出笔记（{count}）',
+				'settings.exportPending': '正在导出笔记文档…',
+				'settings.exportOk': '已导出 {succeeded} 篇对话笔记文档。',
+				'settings.exportPartial': '已导出 {succeeded} 篇对话笔记，失败 {failed} 篇。',
+				'settings.exportFailed': '导出失败',
+				'settings.archiveSelected': '批量归档（{count}）',
+				'settings.unarchiveSelected': '取消归档（{count}）',
+				'settings.archivingPending': '正在批量归档…',
+				'settings.unarchivingPending': '正在批量取消归档…',
+				'settings.batchArchiveOk': '已归档 {succeeded} 个会话。',
+				'settings.batchArchivePartial': '已归档 {succeeded} 个会话，失败 {failed} 个。',
+				'settings.batchUnarchiveOk': '已取消归档 {succeeded} 个会话。',
+				'settings.batchUnarchivePartial': '已取消归档 {succeeded} 个会话，失败 {failed} 个。',
+				'settings.cleanSelectedSnapshots': '仅清快照（{size}）',
+				'settings.orderPref.title': '侧边栏工作区按最近活动自动排序',
+				'settings.orderPref.desc': '开启后自动把正在运行和最近聊过的工作区排在最上面；关闭后立即恢复软件原本的手动顺序。',
+				'bulk.title': '会话整理台',
+				'bulk.desc': '勾选对话即可批量导出笔记、批量归档、清理快照或永久删除（永久删除后无法恢复）。',
 				'bulk.filter.all': '全部',
 				'bulk.filter.active': '未归档',
 				'bulk.filter.archived': '已归档',
@@ -1670,17 +2475,30 @@ window.__ModuleLoader__.load({
 				'settings.storageTitle': 'Total disk usage',
 				'settings.storageSub': '{sessions} sessions',
 				'settings.storageSubWithChildren': '{sessions} sessions (+ {subagents} subagents)',
+				'settings.storageSubWithSnapshots': 'Logs {logs} · Snapshots {snapshots}',
 				'settings.countsTitle': 'Active / Archived',
 				'settings.countsSub': 'Sidebar sessions',
 				'settings.selectedTitle': 'Selected to free',
 				'settings.selectedShort': '{count} selected',
 				'settings.selectedNone': 'No sessions selected',
+				'settings.slimTitle': 'Space cleanup',
+				'settings.snapshots.title': 'Clear rewind snapshots (keep chats)',
+				'settings.snapshots.desc': 'Delete only rewind file backups to reclaim space while keeping every conversation intact.',
+				'settings.snapshots.checking': 'Measuring rewind snapshots…',
+				'settings.snapshots.none': 'No rewind snapshots found',
+				'settings.snapshots.found': '{count} sessions hold rewind snapshots totaling {size}',
+				'settings.snapshots.action': 'Clear snapshots ({size})',
+				'settings.snapshots.idle': 'Nothing to clean',
+				'settings.snapshots.confirmAction': 'Confirm clear',
+				'settings.snapshots.pending': 'Clearing rewind snapshots…',
+				'settings.snapshots.resultOk': 'Cleared {cleaned} rewind snapshots, freed ~{size} (all chats preserved).',
+				'settings.snapshots.resultPartial': 'Cleared {cleaned} snapshots (~{size} freed), skipped {skipped} running.',
 				'settings.orphans.title': 'Orphan subagent cleanup',
 				'settings.orphans.desc': 'Subagent threads left on disk after their parent conversation was deleted (hidden from the sidebar).',
 				'settings.orphans.checking': 'Checking for orphan subagents…',
 				'settings.orphans.none': 'No orphan subagents found',
 				'settings.orphans.found': 'Found {count} orphan subagents using {size}',
-				'settings.orphans.foundWithSqlite': 'Found {count} orphan subagents ({size}; {sqlite} stored in SQLite cannot be swept directly)',
+				'settings.orphans.foundWithSqlite': 'Found {count} orphan subagents ({size}; {sqlite} cannot be swept directly)',
 				'settings.orphans.sweepAction': 'Clean up ({count})',
 				'settings.orphans.sweepIdle': 'Nothing to clean',
 				'settings.orphans.confirmAction': 'Confirm cleanup ({count})',
@@ -1688,8 +2506,21 @@ window.__ModuleLoader__.load({
 				'settings.orphans.resultNone': 'No sweepable orphan subagents remain.',
 				'settings.orphans.resultOk': 'Cleaned up {swept} orphan subagents.',
 				'settings.orphans.resultOkSize': 'Cleaned up {swept} orphan subagents, freed ~{size}.',
-				'settings.orphans.resultPartial': 'Cleaned up {swept} orphan subagents, skipped {skipped} (running or SQLite).',
+				'settings.orphans.resultPartial': 'Cleaned up {swept} orphan subagents, skipped {skipped}.',
 				'settings.orphans.resultPartialSize': 'Cleaned up {swept} orphan subagents (~{size} freed), skipped {skipped}.',
+				'settings.ws.title': 'Storage by workspace',
+				'settings.ws.desc': 'Click any workspace to filter its conversations below.',
+				'settings.ws.descMissing': '{count} workspaces point to folders that no longer exist on disk.',
+				'settings.ws.sessionCount': '{count} sessions',
+				'settings.ws.missingBadge': 'Folder missing',
+				'settings.ws.removeAction': 'Remove missing',
+				'settings.ws.confirmRemove': 'Confirm remove',
+				'settings.ws.removedOk': 'Removed missing workspace “{title}”.',
+				'settings.ws.removeFailed': 'Failed to remove workspace',
+				'settings.ws.expandAll': 'Show all {count} workspaces',
+				'settings.ws.collapse': 'Show fewer workspaces',
+				'settings.quick.stale30d': 'Inactive >30d',
+				'settings.quick.tiny': 'Nearly empty',
 				'settings.workspaceFilterLabel': 'Filter by workspace',
 				'settings.allWorkspaces': 'All workspaces ({count})',
 				'settings.sortLabel': 'Sort order',
@@ -1697,8 +2528,29 @@ window.__ModuleLoader__.load({
 				'settings.sortSize': 'Largest',
 				'settings.clearSelection': 'Clear selection',
 				'settings.subagentBadge': '+{count} subagents',
-				'bulk.title': 'Bulk permanently delete sessions',
-				'bulk.desc': 'Select sessions to destroy permanently. Logs, subagent children, caches and rewind snapshots cannot be recovered.',
+				'settings.snapshotBadge': 'snapshots {size}',
+				'settings.preview': 'Open',
+				'settings.previewHint': 'Close Settings and open this conversation',
+				'settings.previewArchivedHint': 'Unarchive this session before opening it',
+				'settings.exportQaOnly': 'Clean Q&A export (omit reasoning & tool calls)',
+				'settings.exportAction': 'Export notes ({count})',
+				'settings.exportPending': 'Exporting Markdown notes…',
+				'settings.exportOk': 'Exported {succeeded} conversation notes.',
+				'settings.exportPartial': 'Exported {succeeded} notes, {failed} failed.',
+				'settings.exportFailed': 'Export failed',
+				'settings.archiveSelected': 'Archive ({count})',
+				'settings.unarchiveSelected': 'Unarchive ({count})',
+				'settings.archivingPending': 'Archiving sessions…',
+				'settings.unarchivingPending': 'Unarchiving sessions…',
+				'settings.batchArchiveOk': 'Archived {succeeded} sessions.',
+				'settings.batchArchivePartial': 'Archived {succeeded} sessions, {failed} failed.',
+				'settings.batchUnarchiveOk': 'Unarchived {succeeded} sessions.',
+				'settings.batchUnarchivePartial': 'Unarchived {succeeded} sessions, {failed} failed.',
+				'settings.cleanSelectedSnapshots': 'Clear snapshots ({size})',
+				'settings.orderPref.title': 'Auto-order sidebar workspaces by recent activity',
+				'settings.orderPref.desc': 'Float running and recently active workspaces to the top; turn off to restore DSH manual ordering immediately.',
+				'bulk.title': 'Session organizer',
+				'bulk.desc': 'Select conversations to export notes, archive, slim snapshots, or permanently delete.',
 				'bulk.filter.all': 'All',
 				'bulk.filter.active': 'Active',
 				'bulk.filter.archived': 'Archived',
@@ -1841,6 +2693,34 @@ window.__ModuleLoader__.load({
 		/** Ask the Host to sweep all idle orphaned subagent sessions. */
 		function requestSweepOrphans() {
 			return requestApi({ action: 'sweepOrphans' }, BULK_DELETE_TIMEOUT_MS)
+		}
+
+		/** Ask the Host to clear rewind snapshots (all or selected sessions) without touching chats. */
+		function requestCleanSnapshots(sessionIds = null) {
+			return requestApi(
+				Array.isArray(sessionIds) ? { action: 'cleanSnapshots', sessionIds } : { action: 'cleanSnapshots' },
+				BULK_DELETE_TIMEOUT_MS,
+			)
+		}
+
+		/** Ask the Host to export selected sessions as readable Markdown notes. */
+		function requestExportSessions(sessionIds, mode, titles) {
+			return requestApi({ action: 'exportSessions', sessionIds, mode, titles }, BULK_DELETE_TIMEOUT_MS)
+		}
+
+		/** Fallback Host batch archive/unarchive when client workspaces controller lacks the method. */
+		function requestBatchArchive(sessionIds, archived) {
+			return requestApi({ action: 'batchArchive', sessionIds, archived }, BULK_DELETE_TIMEOUT_MS)
+		}
+
+		/** Fallback Host workspace deletion for missing-directory cleanup. */
+		function requestDeleteWorkspace(workspaceId) {
+			return requestApi({ action: 'deleteWorkspace', workspaceId }, DELETE_TIMEOUT_MS)
+		}
+
+		/** Persist plugin preferences (such as `workspaceAutoOrder`) on the Host. */
+		function requestSaveSettings(patch) {
+			return requestApi({ action: 'settings', ...patch }, DELETE_TIMEOUT_MS)
 		}
 
 		/**
@@ -2520,6 +3400,7 @@ window.__ModuleLoader__.load({
 			apply(ctx) {
 				const requestStore = createStore(null)
 				const noticeStore = createStore(null)
+				const workspaceOrderStore = createStore(readStoredAutoOrder())
 
 				ctx.effect(() => {
 					const existing = document.querySelector('style[data-dsh-session-studio]')
@@ -2574,6 +3455,7 @@ window.__ModuleLoader__.load({
 					locale: NS,
 					inject: () => ({
 						ctx,
+						workspaceOrderStore,
 						settleBulk: (deletedIds) => settleAfterBulkDelete(ctx, deletedIds),
 					}),
 				}, SessionManagementSection))
@@ -2584,11 +3466,37 @@ window.__ModuleLoader__.load({
 					order: SETTINGS_SECTION_ORDER,
 				}, SettingsNavIcon))
 
-				// Workspace ordering rides on two services that this plugin does
-				// not declare as hard dependencies, so it waits for both instead
-				// of assuming they are there at activation.
+				// Workspace ordering rides on two optional services and respects the
+				// user's `workspaceAutoOrder` preference live (toggling OFF restores
+				// DSH's committed manual order immediately without a reload).
 				const startOrdering = (scope) => {
-					scope.effect(() => installWorkspaceOrdering(scope), 'dsh-session-studio: workspace order')
+					scope.effect(() => {
+						let detach = null
+						const syncEnabled = () => {
+							const enabled = workspaceOrderStore.getSnapshot() === true
+							if (enabled) {
+								if (detach === null) detach = installWorkspaceOrdering(scope)
+							} else {
+								if (detach !== null) {
+									try { detach() } catch {}
+									detach = null
+								}
+								const model = scope.get('workspaces')?.list
+								if (Array.isArray(model?.committedOrder) && model.committedOrder.length > 0 && typeof model.installOrder === 'function') {
+									try { model.installOrder(model.committedOrder) } catch {}
+								}
+							}
+						}
+						syncEnabled()
+						const unsub = workspaceOrderStore.subscribe(syncEnabled)
+						return () => {
+							unsub()
+							if (detach !== null) {
+								try { detach() } catch {}
+								detach = null
+							}
+						}
+					}, 'dsh-session-studio: workspace order')
 				}
 				if (typeof ctx.inject === 'function') ctx.inject(['workspaces', 'sessions'], startOrdering)
 				else startOrdering(ctx)

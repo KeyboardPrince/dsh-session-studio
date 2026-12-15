@@ -17,6 +17,8 @@ import { openSync, readSync, closeSync, existsSync } from 'node:fs'
 /** Candidate archive locations, most specific first. */
 const CANDIDATES = [
 	process.env.DSH_ASAR,
+	process.env.LOCALAPPDATA ? `${process.env.LOCALAPPDATA}/Programs/DeepSeek Harness/resources/app.asar` : undefined,
+	'D:/Deepseek Harness/resources/app.asar',
 	'D:/dsh/resources/app.asar',
 	'C:/Program Files/DeepSeek Harness/resources/app.asar',
 ].filter((p) => typeof p === 'string' && p !== '')
@@ -103,4 +105,18 @@ const PKG = 'dsh/node_modules/@deepseek-ai'
  */
 export function readPackage(pkg, rel) {
 	return readShipped(`${PKG}/${pkg}/${rel}`)
+}
+
+/**
+ * Read one Harness package file when present, returning undefined if absent.
+ * @param {string} pkg package name, e.g. `dsh-session-store`
+ * @param {string} rel path within the package, e.g. `lib/index.js`
+ * @returns {string|undefined} the file contents, or undefined
+ */
+export function tryReadPackage(pkg, rel) {
+	try {
+		return readPackage(pkg, rel)
+	} catch {
+		return undefined
+	}
 }

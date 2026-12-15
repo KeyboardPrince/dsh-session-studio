@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="icon.svg" alt="dsh-session-hub" width="80">
+  <img src="icon.svg" alt="dsh-session-studio" width="80">
 </p>
 
-# dsh-session-hub
+# dsh-session-studio
 
 DeepSeek Harness（DSH）会话管理中枢插件：提供**永久删除会话**（连同日志目录、投影缓存与回退快照彻底清除，并级联清理子代理子会话）与**侧边栏工作区按最近活动排序**。
 
@@ -16,10 +16,10 @@ DeepSeek Harness（DSH）会话管理中枢插件：提供**永久删除会话**
 
 ### 方式一：npm 包名（推荐）
 
-包名 `dsh-session-hub`。在 DSH 侧栏「插件」页点击 **Add plugin** 填入这个包名，或使用 CLI（`dsh plugin` 会把参数转发给 profile 目录里的 `pnpm`）：
+包名 `dsh-session-studio`。在 DSH 侧栏「插件」页点击 **Add plugin** 填入这个包名，或使用 CLI（`dsh plugin` 会把参数转发给 profile 目录里的 `pnpm`）：
 
 ```sh
-dsh plugin --profile <你的 profile 名> add dsh-session-hub
+dsh plugin --profile <你的 profile 名> add dsh-session-studio
 ```
 
 常见 profile 名如 `web`、`desktop`、`tui`、`headless`。
@@ -29,36 +29,37 @@ dsh plugin --profile <你的 profile 名> add dsh-session-hub
 在 DSH 侧栏「插件」页点击 **Add plugin**，填入：
 
 ```text
-github:KeyboardPrince/dsh-session-hub
+github:KeyboardPrince/dsh-session-studio
 ```
 
 或使用 CLI：
 
 ```sh
-dsh plugin --profile <你的 profile 名> add github:KeyboardPrince/dsh-session-hub
+dsh plugin --profile <你的 profile 名> add github:KeyboardPrince/dsh-session-studio
 ```
 
 如需锁定版本，可以指定标签或 commit：
 
 ```sh
-dsh plugin --profile <你的 profile 名> add github:KeyboardPrince/dsh-session-hub#v0.1.0
+dsh plugin --profile <你的 profile 名> add github:KeyboardPrince/dsh-session-studio#v0.1.0
 ```
 
 ### 方式三：本地目录（开发调试 / 桌面端本地安装）
 
 ```sh
-git clone https://github.com/KeyboardPrince/dsh-session-hub.git
-dsh plugin --profile <你的 profile 名> add ./dsh-session-hub
+git clone https://github.com/KeyboardPrince/dsh-session-studio.git
+dsh plugin --profile <你的 profile 名> add ./dsh-session-studio
 ```
 
-如果使用桌面版插件管理器，也可以直接通过本地安装入口（`install_bundle`）指向克隆下来的 `dsh-session-hub` 目录。
+如果使用桌面版插件管理器，也可以直接通过本地安装入口（`install_bundle`）指向克隆下来的 `dsh-session-studio` 目录。
 
 > 安装完成后，宿主侧变更需**重启 DSH**，客户端侧变更需**硬刷新页面**（`Cmd/Ctrl+Shift+R`）。
 
 ### 验证安装成功
 
-1. 在侧边栏任意会话行点击「`...`」菜单，最下方（官方「归档」之下）应出现危险色的 **「删除会话」**（已归档会话显示 **「删除归档」**）。
-2. 侧边栏多个工作区会自动按最近活动顺序排列。
+1. 在侧边栏任意会话行点击「`...`」菜单，官方「归档」之下应出现危险色的 **「删除会话」**（已归档会话显示 **「删除归档」**）。
+2. 打开 **「设置 → 会话管理」**，应看到总占用空间统计、残留子对话一键清理以及支持按大小排序的批量永久删除列表。
+3. 侧边栏多个工作区会自动按最近活动顺序排列。
 
 > **注意**：删除操作执行就地 `rm -rf`，**不可恢复**。首次验证建议只在新建的测试会话上试用。
 
@@ -79,10 +80,11 @@ DSH 原生不提供会话删除 API（仅支持归档 / 置顶 / 重命名 / 分
 > **不触碰** `<DSH_HOME>/attachments/`（内容寻址且无引用计数，可能被其他会话共享）。
 
 关键机制：
-- **二次确认与超时保护**：点击菜单项后在 `shell.overlay` 弹出模态确认框（展示会话标题）；若宿主超过 **30 秒**未响应，前端自动中止请求、解锁弹窗，并提示用户核对会话列表。
-- **先驱逐后删除 + 复活复查**：由于 DSH 目录是「磁盘 ∪ 内存」并集，插件先 `flush` 并通过 `SessionStore.liveEntryFor` + `detachEntered` 将会话从宿主内存驱逐，再删除磁盘文件；随后等待 300 ms 宽限窗口复查并二次清理可能被宿主异步 `session/disposed` flush 写回的缓存或空目录。
-- **级联清理子代理**：删除父会话时，通过 `listDescendants` 与持久化 header 图有界 BFS 自动找出并销毁其下属的所有 `origin: 'subagent'`（含 Side Chat）子会话；若某个子会话仍在运行，则跳过该子会话而不中断父会话删除。
-- **彻底释放注册表引用与视图收尾**：调用 `unarchiveSession`、`unpinSession` 与 `detachSession`，让该行同时从默认视图和已归档视图消失；删除当前打开的会话时自动跳转到同工作区的其他未归档会话（绝不调用 `startSession` 凭空新建空白会话）。
+- **单条删除 + 「设置 → 会话管理」中枢**：会话行「`...`」菜单保持精简，仅提供单条「删除会话 / 删除归档」（30 秒超时保护）；打开 **「设置 → 会话管理」** 即可查看**总占用空间统计**、**一键清理残留子对话（含体积预览与二次确认）**，以及完整**批量永久删除**列表（支持状态与工作区筛选、关键词搜索、**按时间 / 按大小排序**、下属子对话体积汇总、**Shift+点击连选**、一键全选跳过运行中与数据库存储会话、单次上限 200 条、二次确认与 60 秒超时保护）。
+- **先驱逐后删除 + 确定性队列清缓存**：驱逐内存会话后，直接通过主程序投影缓存的 FIFO 写入队列删除缓存（同步清空硬盘与内存表，消除盲等 300 ms 延迟与缓存复活竞态）；缺失该接口的旧版宿主自动回退到共享宽限复查。
+- **内存活账本 + 零冷日志解压级联清理**：宿主维护轻巧的懒加载头文件/族谱/目录路径索引（通过快速目录名比对感知外部改动），删除历史对话时绝不解压正文日志，并通过分阶段并发流水线一次性清理父会话与下属全部子代理会话（运行中的子会话自动跳过）。
+- **彻底释放注册表引用与秒关收尾**：释放归档/置顶并精准解绑所属工作区；删除当前打开的会话时自动跳转到同工作区其他未归档会话（绝不新建空白会话），确认驱逐后弹窗立刻关闭并在后台静默核对目录。
+- **DSH 0.3.x 数据库存储防护**：识别新版 SQLite 存储会话并礼貌拒绝（返回 `409 sqlite-session`），绝不静默假装删除成功。
 
 ### 2. 侧边栏工作区按最近活动排序
 
@@ -106,13 +108,13 @@ DSH 原生不提供会话删除 API（仅支持归档 / 置顶 / 重命名 / 分
 - **运行闸硬拒绝**：通过 `workspace/session-activity`（回退 `agents` 状态）检测运行中的回合、后台任务、子代理与定时提醒，拒绝删除运行中的会话（返回 `409`）；级联清理与孤儿清扫同样遵守运行闸。
 - **子代理保护**：拒绝通过删除接口直接单独删除 `origin === 'subagent'` 会话（返回 `409` 并指出父会话），防止 Side Chat 标签页变成无法打开的孤儿。
 - **路径穿越纵深防御**：`isSessionId` 白名单显式拒绝 `.`、`..` 与非 `[A-Za-z0-9._-]` 字符；目录定位使用 `encodeSegment` 转义；快照目录与回收站条目解析均额外校验根目录前缀包含关系。
-- **状态文件并发安全**：插件自身状态存于 `<DSH_HOME>/.dsh-session-hub/state.json`（不写入会话日志），所有写路径通过 `withStateLock` 串行化与唯一临时文件原子替换。
+- **状态文件并发安全**：插件自身状态存于 `<DSH_HOME>/.dsh-session-studio/state.json`（不写入会话日志），所有写路径通过 `withStateLock` 串行化与唯一临时文件原子替换。
 
 ---
 
 ## 宿主侧管理 API（无 UI 入口）
 
-除行菜单调用的 `/api/dsh-session-hub.delete` 外，插件还提供一个受鉴权的多路复用管理端点 `/api/dsh-session-hub.api`（POST JSON），可在浏览器同源环境下直接调用：
+除行菜单调用的 `/api/dsh-session-studio.delete` 外，插件还提供一个受鉴权的多路复用管理端点 `/api/dsh-session-studio.api`（POST JSON），可在浏览器同源环境下直接调用：
 
 | `action` | 说明 |
 |---|---|
@@ -128,7 +130,7 @@ DSH 原生不提供会话删除 API（仅支持归档 / 置顶 / 重命名 / 分
 
 ```js
 // 预览孤儿子会话
-await fetch('api/dsh-session-hub.api', {
+await fetch('api/dsh-session-studio.api', {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify({ action: 'sweepOrphans', dryRun: true })
@@ -147,7 +149,6 @@ client.js           客户端侧：菜单项、确认弹窗、超时反馈与工
 locale/{zh,en}.json 插件卡片中英文标题与描述
 icon.svg            插件图标
 test/               离线单测、真实路径校验与契约检查套件
-.scratch/           设计决策记录、工单与变红验证工具链
 ```
 
 ---
@@ -157,21 +158,16 @@ test/               离线单测、真实路径校验与契约检查套件
 ```powershell
 node test/guard-check.mjs                 # 测试护栏与合成残留清扫（21 项）
 node test/host-selftest.mjs               # 宿主删除/级联/运行闸/复查/加固回归（121 项）
-node test/client-selftest.mjs             # 客户端菜单项/确认弹窗/超时反馈（44 项）
+node test/client-selftest.mjs             # 客户端菜单项/确认弹窗/设置页注册/超时反馈
+node test/bulk-delete-check.mjs           # 设置页会话管理（空间统计/按大小排序/孤儿清理/批量删除）
 node test/workspace-order-check.mjs       # 工作区排序四层/宽限/冻结/降级（25 项）
 node test/settle-check.mjs                # 删除后目录收尾回归（16 项）
 node test/catalog-refresh-check.mjs       # 目录并集刷新与事件中继（10 项）
 node test/host-catalog-union-check.mjs    # 宿主并集、驱逐顺序与缓存复活竞态（37 项）
 node test/delete-visibility-check.mjs     # 默认/归档双视图可见性规则（14 项）
 node test/path-resolution-check.mjs       # 真实磁盘路径推导校验（10 项）
-node test/service-contract-check.mjs      # 直读 app.asar 校验宿主服务契约（需本机 DSH 安装或 DSH_ASAR）
-```
-
-变红验证（Mutation Testing）锚点检查与运行：
-
-```powershell
-node .scratch/check-anchors.mjs           # 校验全部变异锚点精确命中一次（42/42）
-node .scratch/redverify-all.mjs           # 逐个注入变异验证测试捕获率
+node test/service-contract-check.mjs      # 直读 app.asar 校验 0.2.x/0.3.x 宿主服务与设置页契约
+node test/perf-regression-check.mjs       # 性能红线、FIFO 队列屏障、活账本与 0.3.x SQLite 防护（20 项）
 ```
 
 更多术语定义见 [GLOSSARY.md](GLOSSARY.md)，协作约定见 [AGENTS.md](AGENTS.md)。

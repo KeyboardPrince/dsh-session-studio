@@ -1,15 +1,12 @@
-# dsh-session-hub — agent notes
+# dsh-session-studio — agent notes
 
-## Agent skills
+## Domain docs
 
-### Issue tracker
+Single-context: `GLOSSARY.md` at the repo root is the vocabulary for session deletion,
+archive, orphan subagent sessions, and sidebar workspace ordering.
 
-Issues live as local markdown files under `.scratch/` (the `dsh-session-hub` effort already uses `.scratch/dsh-session-hub/map.md` + `.scratch/dsh-session-hub/issues/`). See `docs/agents/issue-tracker.md`.
+## Tests
 
-### Triage labels
-
-The five canonical triage roles are used as-is: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: `GLOSSARY.md` at the repo root, `docs/adr/` when ADRs appear. See `docs/agents/domain.md`.
+Offline suites live under `test/`; run them with `node test/<name>.mjs`.
+`test/service-contract-check.mjs` reads the shipped `app.asar` and needs `DSH_ASAR`
+set when DSH is installed outside its default paths.

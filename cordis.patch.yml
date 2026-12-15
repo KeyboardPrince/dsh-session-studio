@@ -1,4 +1,4 @@
 - insert:
-    - id: dsh-session-hub
-      name: '@local/dsh-session-hub'
+    - id: dsh-session-studio
+      name: 'dsh-session-studio'
       config: {}

@@ -12,7 +12,7 @@
  * the contract fails here loudly instead of silently at runtime.
  */
 import { readFileSync } from 'node:fs'
-import { readPackage, ASAR_PATH } from './read-shipped.mjs'
+import { readPackage, tryReadPackage, ASAR_PATH } from './read-shipped.mjs'
 
 const results = []
 const check = (name, ok, detail = '') => {
@@ -28,7 +28,12 @@ const workspaceCtrlModel = readPackage('dsh-api-workspace-controller', 'lib/type
 const uiWorkspace = readPackage('dsh-client-ui-workspace', 'lib/client.js')
 const workspace = readPackage('dsh-workspace', 'lib/index.js')
 const sessionQuery = readPackage('dsh-session-query', 'lib/index.js')
-const sessionStore = readPackage('dsh-session', 'lib/index.js')
+// DSH 0.3.x extracted SessionStore into `@deepseek-ai/dsh-session-store`; 0.2.x kept it in `dsh-session`.
+const sessionStore = tryReadPackage('dsh-session-store', 'lib/index.js')
+	?? readPackage('dsh-session', 'lib/index.js')
+const projCache = readPackage('dsh-session-projection-cache', 'lib/index.js')
+const storageDomain = readPackage('dsh-storage-domain', 'lib/index.js')
+const settingsGeneral = readPackage('dsh-client-ui-settings-general', 'lib/client.js')
 
 const hosted = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
 const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
@@ -49,11 +54,7 @@ check('list snapshot carries byId', /byId: \{\}/.test(sessionCtrlService))
 // `refreshList()` is single-flight, which is why one refresh cannot drop a row
 // when a pull was already running: the settle must re-pull.
 check('sessions.refresh() is single-flight (settle must re-pull)',
-	/refreshList\(\)\s*\{\s*if \(this\.listInflight !== null\) return this\.listInflight/.test(sessionCtrl))
-
-// ---------------------------------------------------------------------------
-// 2. WHY archive-first works: the sidebar hides archived rows
-// ---------------------------------------------------------------------------
+	/refreshList\(\)\s*\{\s*if\s*\(this\.listInflight\s*!==\s*null\)\s*return this\.listInflight/.test(sessionCtrl))
 
 // ---------------------------------------------------------------------------
 // 2. WHY ARCHIVING IS NOT THE FIX: it RELOCATES the row
@@ -65,11 +66,12 @@ check('sessions.refresh() is single-flight (settle must re-pull)',
 // therefore moved into the archived section, not removed — which is exactly the
 // reported bug ("点击删除会归档，点击删除归档也没用").
 check('REGRESSION: the default filter hides an archived id',
-	/function sessionVisible\(session, current, archived, archivedFilter\)\s*\{[\s\S]{0,400}?case "default": return !archived\.has\(session\.id\)/.test(uiWorkspace))
+	/function sessionVisible\(session,current,archived,archivedFilter\)|function sessionVisible\(session, current, archived, archivedFilter\)/.test(uiWorkspace)
+	&& /case\s*["'`]default["'`]:\s*return\s*!archived\.has\(session\.id\)/.test(uiWorkspace))
 check('REGRESSION: the ARCHIVED filter SHOWS an archived id (so archiving relocates, never hides)',
-	/function sessionVisible\([\s\S]{0,500}?case "only": return archived\.has\(session\.id\)/.test(uiWorkspace))
+	/case\s*["'`]only["'`]:\s*return\s*archived\.has\(session\.id\)/.test(uiWorkspace))
 check('the sidebar also hides subagent rows (Side Chat threads are subagent-origin)',
-	/function sessionVisible\([\s\S]{0,200}?if \(session\.origin === "subagent"\) return false/.test(uiWorkspace))
+	/function sessionVisible\([\s\S]{0,200}?session\.origin\s*===\s*["'`]subagent["'`][\s\S]{0,80}?return false/.test(uiWorkspace))
 
 // ---------------------------------------------------------------------------
 // 3. WHY EVICTION IS THE FIX: the catalog is what both views render from
@@ -78,13 +80,18 @@ check('the sidebar also hides subagent rows (Side Chat threads are subagent-orig
 // `SessionStore` owns the only removal site in the codebase, and its two public
 // methods make eviction reachable from a plugin.
 check('REGRESSION: detachEntered is the only store.delete site',
-	/detachEntered\(entry\)\s*\{[\s\S]{0,260}?this\.store\.delete\(entry\.id\)/.test(sessionStore))
+	/detachEntered\(entry\)\s*\{[\s\S]{0,300}?this\.store\.delete\(entry\.id\)/.test(sessionStore))
 check('REGRESSION: detachEntered emits session/disposed (the harness own removal path)',
-	/detachEntered\(entry\)\s*\{[\s\S]{0,300}?if \(entry\.announced\) this\.emitDisposed\(entry\)/.test(sessionStore))
+	/detachEntered\(entry\)\s*\{[\s\S]{0,340}?this\.emitDisposed\(entry\)/.test(sessionStore))
 check('REGRESSION: liveEntryFor is the public accessor eviction needs',
-	/liveEntryFor\(session\)\s*\{[\s\S]{0,200}?return entry/.test(sessionStore))
+	/liveEntryFor\(session\)\s*\{[\s\S]{0,220}?return entry/.test(sessionStore))
 check('the store also exposes flush (a dispose-time write can recreate the log)',
 	/async flush\(session\)\s*\{/.test(sessionStore))
+check('projection-cache exposes table on the same FIFO write chain as session/disposed flush',
+	/this\.table\s*=\s*domain\.table\(["'`]sessions["'`]\)/.test(projCache)
+	&& /ctx\.on\(["'`]session\/disposed["'`][\s\S]{0,120}?flushSoft/.test(projCache)
+	&& /delete\(key\)\s*\{\s*return this\.host\.enqueue/.test(storageDomain)
+	&& /deleteMany\(keys\)\s*\{\s*return this\.host\.enqueue/.test(storageDomain))
 check('unarchiveSession runs no existence check (so a stale id can still be cleared)',
 	/unarchiveSession\(sessionId\)\s*\{\s*return this\.enqueueOperation\(async \(\) => \{\s*const state = this\.requireState\(\)/.test(workspace))
 
@@ -122,7 +129,7 @@ check('the Host relays api-session/removed after deleting',
 check('the settle asks the Session Controller to drop the row',
 	/sessions\?\.handleSessionRemoved\?\.\(sessionId\)/.test(client))
 check('the shipped relay is the only removal path the client has',
-	/ctx\.remote\.\$on\("api-session\/removed",[\s\S]{0,120}?handleSessionRemoved/.test(sessionCtrl))
+	/ctx\.remote\.\$on\(["'`]api-session\/removed["'`],[\s\S]{0,120}?handleSessionRemoved/.test(sessionCtrl))
 
 // The row can come back from the Host's live memory even after the files go.
 // This is why the archive membership is what actually settles the UI.
@@ -130,14 +137,16 @@ check('the Host catalog unions live memory over the disk listing',
 	/for \(const session of this\._ctx\.sessions\.list\(\)\)/.test(sessionQuery)
 	&& /live: true/.test(sessionQuery))
 check('a session leaves the SessionStore only via the enter() disposer',
-	/detachEntered\(entry\)\s*\{[\s\S]{0,200}?this\.store\.delete\(entry\.id\)/.test(sessionStore))
+	/detachEntered\(entry\)\s*\{[\s\S]{0,300}?this\.store\.delete\(entry\.id\)/.test(sessionStore))
+check('the Host refuses DSH 0.3.x SQLite-stored sessions cleanly instead of silently ignoring them',
+	/sqlite-session/.test(hosted))
 
 // ---------------------------------------------------------------------------
 // 6. Navigation: never create a session to fill the gap
 // ---------------------------------------------------------------------------
 
 check('`startSession` is the New Session flow (creates a Session)',
-	/startSession\(workspaceId, options\)\s*\{[\s\S]{0,1300}?this\.openWorkspace\(target/.test(uiWorkspace)
+	/startSession\([\s\S]{0,1600}?openWorkspace\(target/.test(uiWorkspace)
 	&& /createNamed\(request\)\s*\{[\s\S]{0,300}?this\.sessions\.create\(/.test(uiWorkspace))
 check('the plugin never calls startSession',
 	!/uiWorkspace\s*\??\.\s*startSession\s*[?(]/.test(code(client)))
@@ -163,7 +172,17 @@ check('client uses the document-relative form of the same path',
 check('client fetches optional services defensively',
 	/ctx\.get\('sessions'\)/.test(client) && /ctx\.get\('uiWorkspace'\)/.test(client))
 check('client wraps the settle step so a failure cannot fail the deletion',
-	/console\.warn\('dsh-session-hub: post-delete refresh failed'/.test(client))
+	/console\.warn\('dsh-session-studio: post-delete refresh failed'/.test(client))
+
+// ---------------------------------------------------------------------------
+// 8. Settings -> Session Management slot contract (0.2.x & 0.3.x)
+// ---------------------------------------------------------------------------
+
+check('shipped settings shell hosts settings.section and settings.section.icon',
+	/settings\.section/.test(settingsGeneral) && /settings\.section\.icon/.test(settingsGeneral))
+check('client registers Session Management into settings.section with matching icon',
+	/ctx\.slots\.inject\('settings\.section'/.test(client)
+	&& /ctx\.slots\.inject\('settings\.section\.icon'/.test(client))
 
 const failed = results.filter((r) => !r.ok)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)

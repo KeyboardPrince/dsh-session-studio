@@ -1,5 +1,5 @@
 /**
- * Offline test of dsh-session-hub's Client half.
+ * Offline test of dsh-session-studio's Client half.
  *
  * Loads client.js exactly as the page's module loader would, then drives the
  * plugin through a stubbed React and a stubbed slot registry. This proves the
@@ -62,7 +62,7 @@ const check = (name, ok, detail = '') => {
 }
 
 check('module registers a factory', registration !== undefined)
-check('factory id equals the package name', registration?.id === '@local/dsh-session-hub', String(registration?.id))
+check('factory id equals the package name', registration?.id === 'dsh-session-studio', String(registration?.id))
 
 const plugin = registration.factory((name) => {
 	if (name === 'react') return React
@@ -114,20 +114,24 @@ plugin.apply(ctx)
 // ---------------------------------------------------------------------------
 
 check('inserted one style tag', styleTag !== null)
-check('style tag carries the plugin marker', styleTag?.textContent?.includes('.dshsessionhub-item'), '')
+check('style tag carries the plugin marker', styleTag?.textContent?.includes('.dshsessionstudio-item'), '')
 check('registered a zh + en dictionary', dictionaries.length === 1 && dictionaries[0][0] === 'dshPurge',
 	JSON.stringify(dictionaries.map((d) => d[0])))
 check('dictionary has both locales', dictionaries[0]?.[1]?.zh !== undefined && dictionaries[0]?.[1]?.en !== undefined)
 
-const rowEntry = registrations.find((r) => r.owner === 'sidebar.workspaces.session.menu.item')
+const rowEntry = registrations.find((r) => r.owner === 'sidebar.workspaces.session.menu.item' && r.options?.id === 'dsh-session-studio.delete')
 const dialogEntry = registrations.find((r) => r.owner === 'shell.overlay')
+const settingsEntry = registrations.find((r) => r.owner === 'settings.section' && r.options?.id === 'dsh-session-studio')
+const settingsIconEntry = registrations.find((r) => r.owner === 'settings.section.icon' && r.options?.id === 'dsh-session-studio')
 
-check('registered exactly one menu row', registrations.filter((r) => r.owner === 'sidebar.workspaces.session.menu.item').length === 1)
-check('menu row uses order 500 (below archive 400)', rowEntry?.options?.order === 500, String(rowEntry?.options?.order))
-check('menu row id is namespaced', rowEntry?.options?.id === 'dsh-session-hub.delete', String(rowEntry?.options?.id))
+check('registered exactly one session menu row (single delete only)', registrations.filter((r) => r.owner === 'sidebar.workspaces.session.menu.item').length === 1)
+check('single-delete menu row uses order 500 (below archive 400)', rowEntry?.options?.order === 500, String(rowEntry?.options?.order))
+check('menu row id is namespaced', rowEntry?.options?.id === 'dsh-session-studio.delete', String(rowEntry?.options?.id))
 check('menu row declares the locale namespace', rowEntry?.options?.locale === 'dshPurge')
 check('registered a shell.overlay dialog', dialogEntry !== undefined)
 check('dialog lives outside the menu row (row unmounts with it)', dialogEntry?.owner !== rowEntry?.owner)
+check('registered a settings.section management page and matching nav icon',
+	settingsEntry !== undefined && settingsIconEntry !== undefined && settingsEntry?.options?.locale === 'dshPurge')
 
 // ---------------------------------------------------------------------------
 // Row rendering
@@ -178,12 +182,12 @@ const normalButtons = walk(normal.tree).filter((el) => el.type === 'button')
 check('row renders exactly one button', normalButtons.length === 1, `${normalButtons.length} buttons`)
 check('row button is a menuitem', normalButtons[0]?.props?.role === 'menuitem')
 check('row button is type=button', normalButtons[0]?.props?.type === 'button')
-const normalLabels = walk(normal.tree).filter((el) => el.type === 'span' && el.props?.className === 'dshsessionhub-item-label')
+const normalLabels = walk(normal.tree).filter((el) => el.type === 'span' && el.props?.className === 'dshsessionstudio-item-label')
 check('normal row reads 删除会话', normalLabels[0]?.props?.children === '删除会话', String(normalLabels[0]?.props?.children))
-check('row is visually destructive', String(normalButtons[0]?.props?.className).includes('dshsessionhub-item-danger'))
+check('row is visually destructive', String(normalButtons[0]?.props?.className).includes('dshsessionstudio-item-danger'))
 
 const archivedRow = renderRow({ archived: true })
-const archivedLabels = walk(archivedRow.tree).filter((el) => el.type === 'span' && el.props?.className === 'dshsessionhub-item-label')
+const archivedLabels = walk(archivedRow.tree).filter((el) => el.type === 'span' && el.props?.className === 'dshsessionstudio-item-label')
 check('archived row reads 删除归档', archivedLabels[0]?.props?.children === '删除归档', String(archivedLabels[0]?.props?.children))
 
 // Click behaviour: close the menu first, then open the dialog.
@@ -229,11 +233,11 @@ const buttons = dialogEls.filter((el) => el.type === 'button')
 const confirm = buttons.find((el) => el.props?.children === '确认删除')
 const cancel = buttons.find((el) => el.props?.children === '取消')
 check('dialog offers 确认删除 and 取消', confirm !== undefined && cancel !== undefined)
-check('confirm button is destructive', String(confirm?.props?.className).includes('dshsessionhub-button-danger'))
+check('confirm button is destructive', String(confirm?.props?.className).includes('dshsessionstudio-button-danger'))
 check('cancel is the initial focus target', cancel?.props?.['data-modal-autofocus'] === '')
 
 const styles = String(styleTag.textContent)
-check('dialog styles are present', styles.includes('.dshsessionhub-modal-dialog') && styles.includes('.dshsessionhub-modal-mask'))
+check('dialog styles are present', styles.includes('.dshsessionstudio-modal-dialog') && styles.includes('.dshsessionstudio-modal-mask'))
 check('styles use theme tokens', styles.includes('var(--dsw-alias-'))
 check('no class name leaks an unprefixed selector', !/\.(item|modal-root|button)\s*\{/.test(styles))
 
@@ -309,9 +313,9 @@ noticeStore.set(null)
 // ---------------------------------------------------------------------------
 {
 	const prevFetch = globalThis.fetch
-	const prevTimeout = globalThis.__DSH_SESSION_HUB_DELETE_TIMEOUT_MS__
+	const prevTimeout = globalThis.__DSH_SESSION_STUDIO_DELETE_TIMEOUT_MS__
 	let sawSignal = false
-	globalThis.__DSH_SESSION_HUB_DELETE_TIMEOUT_MS__ = 25
+	globalThis.__DSH_SESSION_STUDIO_DELETE_TIMEOUT_MS__ = 25
 	globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
 		if (init?.signal) {
 			sawSignal = true
@@ -345,8 +349,8 @@ noticeStore.set(null)
 		check('timed-out dialog closes when Cancel is clicked', requestStore.getSnapshot() === null)
 	} finally {
 		globalThis.fetch = prevFetch
-		if (prevTimeout === undefined) delete globalThis.__DSH_SESSION_HUB_DELETE_TIMEOUT_MS__
-		else globalThis.__DSH_SESSION_HUB_DELETE_TIMEOUT_MS__ = prevTimeout
+		if (prevTimeout === undefined) delete globalThis.__DSH_SESSION_STUDIO_DELETE_TIMEOUT_MS__
+		else globalThis.__DSH_SESSION_STUDIO_DELETE_TIMEOUT_MS__ = prevTimeout
 	}
 }
 

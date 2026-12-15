@@ -4,7 +4,9 @@
 
 # dsh-session-studio
 
-DeepSeek Harness（DSH）会话管理中枢插件：提供**永久删除会话**（连同日志目录、投影缓存与回退快照彻底清除，并级联清理子代理子会话）与**侧边栏工作区按最近活动排序**。
+简体中文 | [English](README.en.md)
+
+DeepSeek Harness（DSH）会话管理中枢插件：提供**永久删除会话**（支持 JSONL 与 DSH 0.3.x SQLite、删除前影响预览与运行中提前拦截、级联清理子代理）、**「设置 → 会话管理」整理台**（总空间统计、回退快照瘦身、残留子对话清理、工作区空间排行与失效体检、Markdown 笔记导出、批量归档与批量永久删除），以及可开关的**侧边栏工作区按最近活动排序**。
 
 纯 ESM JavaScript，**无构建步骤**、不依赖任何 `@deepseek-ai/*` 客户端包，只硬依赖宿主 `connection` 服务。
 
@@ -12,7 +14,7 @@ DeepSeek Harness（DSH）会话管理中枢插件：提供**永久删除会话**
 
 ## 安装
 
-需要 DeepSeek Harness `0.2.1-rc.2` / `0.2.1-rc.3`、Node.js 18+。三种装法任选：
+需要 DeepSeek Harness `0.2.1-rc.2` ～ `0.3.x`、Node.js 18+。三种装法任选：
 
 ### 方式一：npm 包名（推荐）
 
@@ -41,7 +43,7 @@ dsh plugin --profile <你的 profile 名> add github:KeyboardPrince/dsh-session-
 如需锁定版本，可以指定标签或 commit：
 
 ```sh
-dsh plugin --profile <你的 profile 名> add github:KeyboardPrince/dsh-session-studio#v0.1.0
+dsh plugin --profile <你的 profile 名> add github:KeyboardPrince/dsh-session-studio#v0.1.2
 ```
 
 ### 方式三：本地目录（开发调试 / 桌面端本地安装）
@@ -124,6 +126,7 @@ DSH 原生不提供会话删除 API（仅支持归档 / 置顶 / 重命名 / 分
 | `action` | 说明 |
 |---|---|
 | `list` | 返回会话列表（含 JSONL/SQLite `sizeBytes`、`snapshotBytes`、`live`、`orphan`、`deletable`）、插件偏好 `settings`、工作区健康状态 `workspaces` 与回退快照汇总 `rewindSnapshots` |
+| `inspect` | 只读预览单个会话的运行状态、级联子代理数量（含运行中数量）与预计释放空间 |
 | `delete` / `deleteMany` | 永久删除单个或批量会话（单次上限 200 个；同时支持 JSONL 与 DSH 0.3.x SQLite） |
 | `listOrphans` / `sweepOrphans` | 列出或一键清扫全部孤儿子代理（含多层嵌套孤儿，支持 `dryRun: true`） |
 | `cleanSnapshots` | 仅清理全部或指定会话的回退快照（保留全部聊天记录，跳过运行中会话） |

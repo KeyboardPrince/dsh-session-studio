@@ -18,7 +18,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -696,6 +696,101 @@ async function findSessionDirs(sessionId) {
 		}
 	}))
 	return checks.filter((dir) => dir !== undefined)
+}
+
+/**
+ * Compute the byte size of one file or directory tree without following symlinks.
+ *
+ * Read-only best-effort helper for the pre-delete impact preview: missing paths
+ * or permission errors simply return 0 rather than failing the preview.
+ *
+ * @param targetPath - absolute file or directory path.
+ * @param depth - remaining recursion depth guard.
+ * @returns total bytes on disk.
+ */
+async function pathSizeBytes(targetPath, depth = 16) {
+	if (depth < 0) return 0
+	let info
+	try {
+		info = await lstat(targetPath)
+	} catch {
+		return 0
+	}
+	if (info.isSymbolicLink()) return 0
+	if (info.isFile()) return info.size
+	if (!info.isDirectory()) return 0
+	let entries
+	try {
+		entries = await readdir(targetPath, { withFileTypes: true })
+	} catch {
+		return 0
+	}
+	let total = 0
+	for (const entry of entries) {
+		total += await pathSizeBytes(join(targetPath, entry.name), depth - 1)
+	}
+	return total
+}
+
+/**
+ * Inspect what deleting a session would affect, without mutating anything.
+ *
+ * Drives the confirmation dialog's pre-delete preview: whether the session is
+ * currently running, how many subagent descendants would be cascaded (and how
+ * many of those are running and therefore skipped), and how many bytes of logs,
+ * projection cache, and rewind snapshots would be reclaimed.
+ *
+ * @param ctx - the plugin context.
+ * @param sessionId - the session to inspect.
+ * @returns the read-only impact summary.
+ */
+async function inspectSession(ctx, sessionId) {
+	const index = ctx?.[CORPUS_INDEX_KEY]
+	if (typeof index?.sync === 'function') await index.sync()
+	const [activity, children, sqliteSizes] = await Promise.all([
+		sessionActivity(ctx, sessionId),
+		findSubagentDescendants(ctx, sessionId),
+		readSqliteSessionSizes(ctx),
+	])
+	const running = activity.length > 0
+
+	let logBytes = 0
+	let cacheBytes = 0
+	let snapshotBytes = 0
+
+	const accumulate = async (id) => {
+		const dirs = await findSessionDirs(id)
+		if (dirs.length > 0) {
+			for (const dir of dirs) logBytes += await pathSizeBytes(dir)
+		} else if (sqliteSizes.has(id)) {
+			logBytes += sqliteSizes.get(id)
+		}
+		cacheBytes += await pathSizeBytes(projectionCachePath(id))
+		snapshotBytes += await pathSizeBytes(rewindSnapshotDir(id))
+	}
+
+	await accumulate(sessionId)
+
+	let runningCascadeCount = 0
+	await mapLimited(children, IO_CONCURRENCY, async (child) => {
+		const childActivity = await sessionActivity(ctx, child)
+		if (childActivity.length > 0) {
+			runningCascadeCount++
+			return
+		}
+		await accumulate(child)
+	})
+
+	return {
+		sessionId,
+		running,
+		cascadeCount: children.length,
+		runningCascadeCount,
+		logBytes,
+		cacheBytes,
+		snapshotBytes,
+		totalBytes: logBytes + cacheBytes + snapshotBytes,
+	}
 }
 
 /**
@@ -1847,6 +1942,10 @@ async function runAction(ctx, action, body) {
 					orphanBytes: orphanSnapBytes,
 				},
 			}
+		}
+		case 'inspect': {
+			if (!isSessionId(body?.sessionId)) throw badRequest('请求缺少合法的 sessionId。')
+			return inspectSession(ctx, body.sessionId)
 		}
 		case 'delete': {
 			if (!isSessionId(body?.sessionId)) throw badRequest('请求缺少合法的 sessionId。')

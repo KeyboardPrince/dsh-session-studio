@@ -1,16 +1,39 @@
 {
   "name": "dsh-session-studio",
-  "version": "0.1.0",
-  "description": "Session organization studio for DeepSeek Harness: permanently delete conversations (logs, caches, rewind snapshots) with cascade and orphan sweep; order the sidebar's workspaces by recent activity",
+  "version": "0.1.2",
+  "description": "Session organization studio for DeepSeek Harness: permanent deletion (JSONL & SQLite) with pre-delete preview, cascade and orphan sweep; Settings console for storage stats, workspace ranking, snapshot slimming, Markdown export, batch archive/delete, and toggleable recent-activity workspace ordering",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KeyboardPrince/dsh-session-studio.git"
+  },
+  "homepage": "https://github.com/KeyboardPrince/dsh-session-studio#readme",
+  "bugs": {
+    "url": "https://github.com/KeyboardPrince/dsh-session-studio/issues"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
     "session",
     "delete",
-    "purge"
+    "purge",
+    "export",
+    "workspace"
   ],
   "type": "module",
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.4.0-0",
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node test/guard-check.mjs && node test/host-selftest.mjs && node test/client-selftest.mjs && node test/bulk-delete-check.mjs && node test/studio-features-check.mjs && node test/workspace-order-check.mjs && node test/settle-check.mjs && node test/catalog-refresh-check.mjs && node test/host-catalog-union-check.mjs && node test/delete-visibility-check.mjs && node test/perf-regression-check.mjs",
+    "test:host": "node test/host-selftest.mjs",
+    "test:client": "node test/client-selftest.mjs",
+    "test:studio": "node test/studio-features-check.mjs && node test/bulk-delete-check.mjs",
+    "test:order": "node test/workspace-order-check.mjs",
+    "test:perf": "node test/perf-regression-check.mjs",
+    "test:contract": "node test/service-contract-check.mjs"
+  },
   "icon": "./icon.svg",
   "exports": {
     ".": "./index.js",
@@ -26,6 +49,7 @@
     "icon.svg",
     "locale/*.json",
     "README.md",
+    "README.en.md",
     "GLOSSARY.md",
     "LICENSE"
   ],
@@ -46,7 +70,9 @@
     "compatibility": {
       "dshReleases": {
         "0.2.1-rc.2": "compatible",
-        "0.2.1-rc.3": "compatible"
+        "0.2.1-rc.3": "compatible",
+        "0.2.2-rc.5": "compatible",
+        "0.3.0-rc.2": "compatible"
       }
     }
   }

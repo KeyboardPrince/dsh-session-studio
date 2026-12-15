@@ -327,6 +327,17 @@ check('list inspects workspace paths (ws-1 exists=true, ws-missing exists=false)
 	&& body.workspaces?.find((w) => w.workspaceId === 'ws-missing')?.pathExists === false,
 	JSON.stringify(body.workspaces))
 
+// 3b. Verify read-only `inspect` preview (works on BOTH SQLite and running JSONL!)
+res = await postApi({ action: 'inspect', sessionId: SQ_SOLO })
+body = await res.json()
+check('inspect previews SQLite log bytes + rewind snapshot bytes (1524 + 4096 = 5620) without mutating',
+	res.status === 200 && body.running === false && body.logBytes === 1524 && body.snapshotBytes === 4096 && body.totalBytes === 5620,
+	JSON.stringify(body))
+res = await postApi({ action: 'inspect', sessionId: JSONL_RUN })
+body = await res.json()
+check('inspect detects running session upfront for confirm dialog guard',
+	res.status === 200 && body.running === true, JSON.stringify(body))
+
 // ---------------------------------------------------------------------------
 // 4. Verify Markdown Note Export (`qa` clean mode vs `full` mode)
 // ---------------------------------------------------------------------------

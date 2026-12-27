@@ -2706,7 +2706,22 @@ async function inspectWorkspaces(ctx) {
 	return mapLimited(list, IO_CONCURRENCY, async (ws) => {
 		const rec = ws?.record ?? ws
 		const workspaceId = rec?.id ?? ws?.id ?? ws?.workspaceId
-		const path = typeof rec?.path === 'string' ? rec.path : (typeof ws?.path === 'string' ? ws.path : '')
+		const envId = rec?.defaultEnvironmentId ?? ws?.defaultEnvironmentId
+		let envPath = ''
+		if (typeof envId === 'string' && envId !== '' && typeof registry?.environments?.mainDirectory === 'function') {
+			try {
+				const resolved = registry.environments.mainDirectory(envId)
+				if (typeof resolved === 'string') envPath = resolved
+			} catch {
+				// Best-effort Storage v3 environment directory resolution.
+			}
+		}
+		const path =
+			typeof rec?.path === 'string' && rec.path !== ''
+				? rec.path
+				: typeof ws?.path === 'string' && ws.path !== ''
+					? ws.path
+					: envPath
 		const title = typeof rec?.title === 'string' && rec.title !== '' ? rec.title : path
 		let pathExists = true
 		if (path !== '') {

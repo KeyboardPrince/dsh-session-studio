@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto'
 import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import zlib from 'node:zlib'
 
 /** Route path the Client half posts to for a delete. Must live under `/api`. */
 const DELETE_ROUTE = '/api/dsh-session-studio.delete'
@@ -34,6 +35,58 @@ const DELETE_ROUTE = '/api/dsh-session-studio.delete'
  * closed set, so an unknown action is a 400 rather than a silent no-op.
  */
 const API_ROUTE = '/api/dsh-session-studio.api'
+
+/** Dedicated binary POST route returning a DEFLATE-compressed UTF-8 ZIP archive. */
+const EXPORT_ZIP_ROUTE = '/api/dsh-session-studio.export-zip'
+
+/** Plugin-private suffix used to pre-stage `.segments/<hash>.json` route markers during 2PC SQLite deletion. */
+const MARKER_STAGING_SUFFIX = '.studio-deleting'
+
+/** Whether a session origin is a non-sidebar child conversation (`subagent` or native `side`). */
+function isChildOrigin(origin) {
+	return origin === 'subagent' || origin === 'side'
+}
+
+/** Whether a SQLite/persistence error indicates a busy or locked database (mapped to 409, no retry). */
+function isSqliteBusyError(error) {
+	if (error === null || typeof error !== 'object') return false
+	if (error.code === 'SESSION_STORAGE_LOCKED' || error.code === 'SQLITE_BUSY') return true
+	if (typeof error.errcode === 'number' && (error.errcode & 0xff) === 5) return true
+	return /SQLITE_BUSY|database is locked/i.test(String(error.message ?? ''))
+}
+
+/** Compute the `.segments/<sha256>.json` marker path for one session id. */
+function markerPathFor(persist, segDir, sessionId) {
+	return typeof persist?.markerPath === 'function'
+		? resolve(persist.markerPath(sessionId))
+		: resolve(segDir, `${createHash('sha256').update(sessionId).digest('hex')}.json`)
+}
+
+/**
+ * Background startup sweep for leftover `*.studio-deleting` staging markers.
+ * Always deletes (NEVER restores back to `.json`): a leftover staging file from
+ * a committed delete must never recreate an orphan `.json` marker that would
+ * make `list()` throw `SESSION_STORAGE_MISSING`, while deleting it after an
+ * aborted rollback is safe because `selected()` falls back to `sqlite.stat()`.
+ */
+async function cleanupStaleMarkerStaging(ctx) {
+	try {
+		const segDir = ctx.get('sessionPersistence')?.directory
+		if (typeof segDir !== 'string' || segDir === '') return
+		const root = resolve(segDir)
+		const entries = await readdir(root)
+		for (const name of entries) {
+			if (!name.endsWith(MARKER_STAGING_SUFFIX)) continue
+			try {
+				await rm(resolve(root, name), { force: true })
+			} catch {
+				// Best-effort cleanup; never throw on startup.
+			}
+		}
+	} catch {
+		// Directory absent or persistence not ready.
+	}
+}
 
 /** Where this plugin keeps its own state. Never inside a session log. */
 const STATE_DIR_NAME = '.dsh-session-studio'
@@ -149,25 +202,198 @@ async function readSqliteSessionSizes(ctx) {
 }
 
 /**
- * Permanently delete one or more DSH 0.3.x SQLite-stored sessions inside one
- * fork-safe, trigger-preserving atomic transaction.
+ * Check whether a session is backed by SQLite storage using authoritative host
+ * signals (snapshot, `publishedRoutes`, or `.segments/<hash>.json` marker).
+ * Never gates on `dirs.length === 0` because `SessionWriteLease.acquire` creates
+ * a legacy session directory even for pure SQLite sessions.
+ */
+async function detectSqliteSession(ctx, sessionId, index) {
+	const persist = ctx.get('sessionPersistence')
+	let snap = index?.home === dshHome() ? index.snapshotById?.get?.(sessionId) : undefined
+	if (snap === undefined) {
+		try {
+			snap = await persist?.stat?.(sessionId)
+		} catch {
+			snap = undefined
+		}
+	}
+	if (isSqliteSnapshot(snap)) return true
+	if (persist?.publishedRoutes?.has?.(sessionId) === true) return true
+	if (typeof persist?.directory === 'string' && persist.directory !== '') {
+		const segDir = resolve(persist.directory)
+		const marker = markerPathFor(persist, segDir, sessionId)
+		if ((marker.startsWith(segDir + '/') || marker.startsWith(segDir + '\\')) && await exists(marker)) {
+			return true
+		}
+	}
+	return false
+}
+
+/**
+ * Check all in-process SQLite concurrency gates for one session id.
+ * Awaits closing writer handles and re-checks before returning.
  *
- * How fork safety and schema integrity are guaranteed:
- * 1. Awaits any settling writer handle and refuses pending creations.
- * 2. Deletes ONLY the target rows from `sessions`.
- * 3. Computes segments with ZERO surviving session references across `segment_paths`,
- *    so ancestor segments shared with any forked sibling session stay 100% intact.
- * 4. Inside the same `BEGIN IMMEDIATE ... COMMIT` transaction, reads the exact
- *    existing SQL of `events_no_delete` / `paths_no_delete`, drops them, deletes
- *    unreferenced rows from derived tables, `cold_segments`, `events`,
- *    `segment_paths`, and `segments` (leaf-first to honor foreign keys), then
- *    recreates the exact original triggers before committing.
- * 5. After `COMMIT`, removes any unreferenced `.cold` archive files and the
- *    `.segments/<sha256>.json` routing marker files + `publishedRoutes` entries.
+ * @throws error tagged `session-running` when the session is creating, warming,
+ * writing, or held by a non-closing handle.
+ */
+async function assertSqliteIdle(sqlite, sessionId) {
+	if (sqlite.creating?.has?.(sessionId) || sqlite.pendingCreates?.has?.(sessionId)) {
+		const error = new Error('这个会话正在创建中，无法删除。请稍后再试。')
+		error.code = 'session-running'
+		throw error
+	}
+	if (sqlite.warming?.has?.(sessionId)) {
+		const error = new Error('这个会话正在从冷归档恢复中，无法删除。请稍后再试。')
+		error.code = 'session-running'
+		throw error
+	}
+	const checkHandles = () => {
+		const handles = sqlite.handles
+		if (handles === undefined || handles === null) return false
+		for (const handle of handles) {
+			if (handle?.id === sessionId && handle.closeCompletion === undefined) return true
+		}
+		return false
+	}
+	const writer = sqlite.writers?.get?.(sessionId)
+	if (writer !== undefined) {
+		if (writer.closeCompletion !== undefined) {
+			await writer.closeCompletion
+			if (sqlite.creating?.has?.(sessionId) || sqlite.pendingCreates?.has?.(sessionId) || sqlite.warming?.has?.(sessionId)) {
+				const error = new Error('这个会话正在创建或恢复中，无法删除。请稍后再试。')
+				error.code = 'session-running'
+				throw error
+			}
+			const afterWriter = sqlite.writers?.get?.(sessionId)
+			if (afterWriter !== undefined && afterWriter.closeCompletion === undefined) {
+				const error = new Error('这个会话仍有活跃写入句柄，无法删除。请先停止它。')
+				error.code = 'session-running'
+				throw error
+			}
+		} else {
+			const error = new Error('这个会话仍有活跃写入句柄，无法删除。请先停止它。')
+			error.code = 'session-running'
+			throw error
+		}
+	}
+	if (checkHandles()) {
+		const error = new Error('这个会话仍有活跃读写句柄，无法删除。请稍后再试。')
+		error.code = 'session-running'
+		throw error
+	}
+}
+
+/**
+ * Read lightweight SQLite storage metrics (file sizes + freelist reclaimable bytes)
+ * and whether the host exposes `compactStorage()`.
+ */
+async function readSqliteStorageInfo(ctx) {
+	const backend = sqliteBackend(ctx)
+	if (backend === undefined) return null
+	const { persist, sqlite } = backend
+	const canCompact = typeof persist?.compactStorage === 'function' || typeof sqlite?.compactStorage === 'function'
+	const dbPath = typeof sqlite.path === 'string' && sqlite.path !== '' ? sqlite.path : undefined
+	let dbFileBytes = 0
+	let walFileBytes = 0
+	let reclaimableBytes = 0
+	try {
+		if (typeof sqlite.exists === 'function' && !(await sqlite.exists())) {
+			return { dbFileBytes: 0, walFileBytes: 0, reclaimableBytes: 0, canCompact }
+		}
+		if (dbPath !== undefined) {
+			try {
+				const st = await stat(dbPath)
+				if (Number.isFinite(st?.size)) dbFileBytes = st.size
+			} catch {}
+			try {
+				const wst = await stat(`${dbPath}-wal`)
+				if (Number.isFinite(wst?.size)) walFileBytes = wst.size
+			} catch {}
+		}
+		const db = await sqlite.database()
+		const pageSize = Number(db.prepare('PRAGMA page_size').get()?.page_size ?? 0)
+		const freelist = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0)
+		if (Number.isFinite(pageSize) && Number.isFinite(freelist) && pageSize > 0 && freelist >= 0) {
+			reclaimableBytes = pageSize * freelist
+		}
+	} catch {
+		// Best-effort read-only telemetry.
+	}
+	return { dbFileBytes, walFileBytes, reclaimableBytes, canCompact }
+}
+
+/**
+ * Trigger the host's Worker-thread SQLite compaction (`VACUUM` + checkpoint).
+ * Maps `SESSION_STORAGE_LOCKED` / `SQLITE_BUSY` to 409 without retrying.
+ */
+async function compactSqliteStorage(ctx) {
+	const backend = sqliteBackend(ctx)
+	const compactFn = typeof backend?.persist?.compactStorage === 'function'
+		? () => backend.persist.compactStorage()
+		: typeof backend?.sqlite?.compactStorage === 'function'
+			? () => backend.sqlite.compactStorage()
+			: undefined
+	if (compactFn === undefined) {
+		const error = new Error('当前宿主版本不支持整理数据库空间（需要 DSH 0.4+）。')
+		error.code = 'sqlite-unsupported'
+		throw error
+	}
+	try {
+		const res = await compactFn()
+		const beforeBytes = Number.isFinite(res?.beforeBytes) ? res.beforeBytes : 0
+		const afterBytes = Number.isFinite(res?.afterBytes) ? res.afterBytes : 0
+		return {
+			beforeBytes,
+			afterBytes,
+			freedBytes: Math.max(0, beforeBytes - afterBytes),
+			checkpointPending: res?.checkpointPending === true,
+		}
+	} catch (error) {
+		if (isSqliteBusyError(error)) {
+			const busy = new Error('数据库正有会话写入或后台归档，请稍后重试。')
+			busy.code = 'sqlite-busy'
+			throw busy
+		}
+		if (error?.code === 'SESSION_STORAGE_NOT_READY') {
+			const notReady = new Error('数据库尚未就绪，请先打开或刷新会话列表后再试。')
+			notReady.code = 'sqlite-not-ready'
+			throw notReady
+		}
+		throw error
+	}
+}
+
+/**
+ * Permanently delete one or more DSH 0.3.x / 0.4.x SQLite-stored sessions using
+ * Pre-stage 2PC route-marker isolation inside one fork-safe, trigger-preserving
+ * atomic transaction:
+ *
+ * 0. Pre-gates & read-only trigger pre-check (all BEFORE Step 1):
+ *    `creating`, `pendingCreates`, `writers` (await `closeCompletion` & recheck),
+ *    non-closing `handles` Set, `warming`, unknown `BEFORE DELETE` trigger abort,
+ *    `assertHealthy()`, and `waitForCompaction()`.
+ * 1. Step 1 (Pre-stage): keep `publishedRoutes` intact; serially remove any
+ *    stale `.studio-deleting` and `rename(marker, marker + '.studio-deleting')`
+ *    (`ENOENT` treated as success). On failure, `Promise.allSettled` restores all
+ *    staged markers and returns 409 `marker-busy` with zero DB changes.
+ * 2. Step 2 (Sync SQLite transaction, zero `await`): wrapped in
+ *    `sqlite.afterCompaction?.()` when present; uses single-parameter
+ *    `json_each(?)`, deletes `segment_paths` strictly by clustered PK prefix
+ *    `segment_id IN (SELECT value FROM json_each(?))`, deletes `segments`
+ *    leaf-first, and restores whitelisted triggers from their original DDL.
+ *    On error, `ROLLBACK` (transactional DDL auto-restores triggers — never
+ *    recreate in `finally`), `Promise.allSettled` restores staged markers, and
+ *    maps `SQLITE_BUSY` / `SESSION_STORAGE_LOCKED` to 409 without retrying.
+ * 3. Step 3 (Post-commit non-blocking cleanup): delete `publishedRoutes`, remove
+ *    `.studio-deleting`, re-check for any late `.json` marker written by an
+ *    in-flight `publish()`, and remove cold archives `${name}.jsonl.zst` via
+ *    plugin `removeIfPresent` (not `sqlite.removeArchive`, which swallows errors).
+ *    Residual Step 3 errors are returned in `warnings` + logged via `ctx.logger.warn`
+ *    without flipping `removedRows` / `ok: true`.
  *
  * @param ctx - the plugin context.
  * @param sessionIds - distinct SQLite session ids to destroy.
- * @returns Map of `sessionId -> { removedRows, removedSegments, removedColdFiles }`.
+ * @returns Map of `sessionId -> { removedRows, removedSegments, removedColdFiles, warnings }`.
  */
 async function deleteSqliteSessions(ctx, sessionIds) {
 	const out = new Map()
@@ -176,139 +402,219 @@ async function deleteSqliteSessions(ctx, sessionIds) {
 	if (backend === undefined) throw sqliteSessionError(sessionIds[0])
 	const { persist, sqlite } = backend
 
+	// Step 0: Pre-gates (all BEFORE marker rename).
 	for (const id of sessionIds) {
-		if (sqlite.pendingCreates?.has?.(id)) {
-			const error = new Error('这个会话正在创建中，无法删除。请稍后再试。')
-			error.code = 'session-running'
+		await assertSqliteIdle(sqlite, id)
+	}
+
+	if (typeof sqlite.exists === 'function' && !(await sqlite.exists())) {
+		for (const id of sessionIds) out.set(id, { removedRows: 0, removedSegments: 0, removedColdFiles: 0, warnings: [] })
+		return out
+	}
+
+	sqlite.assertHealthy?.()
+	if (typeof sqlite.waitForCompaction === 'function') await sqlite.waitForCompaction()
+
+	const db = await sqlite.database()
+
+	// Read-only trigger pre-check BEFORE Step 1: abort if any unknown BEFORE DELETE
+	// trigger exists on `events` or `segment_paths`.
+	const allowedTriggers = new Set(['events_no_delete', 'paths_no_delete'])
+	const beforeDeleteTriggers = db.prepare(
+		`SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('events', 'segment_paths') AND sql IS NOT NULL AND upper(sql) LIKE '%BEFORE DELETE%'`,
+	).all()
+	for (const trig of beforeDeleteTriggers) {
+		if (!allowedTriggers.has(trig.name)) {
+			const error = new Error(`检测到未知的数据库触发器 ${trig.name}，已中止删除以保护数据完整性。`)
+			error.code = 'sqlite-trigger-unknown'
 			throw error
 		}
-		const writer = sqlite.writers?.get?.(id)
-		if (writer !== undefined) {
-			if (writer.closeCompletion !== undefined) {
-				await writer.closeCompletion
-			} else {
-				const error = new Error('这个会话仍有活跃写入句柄，无法删除。请先停止它。')
-				error.code = 'session-running'
-				throw error
+	}
+	const triggers = db.prepare(
+		`SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN ('events_no_delete', 'paths_no_delete') AND sql IS NOT NULL`,
+	).all()
+
+	// Step 1: Pre-stage route markers (`.json` -> `.json.studio-deleting`).
+	// Keep `publishedRoutes` untouched until Step 3 so `publish()` takes its fast path.
+	const segDir = typeof persist.directory === 'string' && persist.directory !== '' ? resolve(persist.directory) : undefined
+	const stagedMarkers = []
+	if (segDir !== undefined) {
+		for (const id of sessionIds) {
+			const marker = markerPathFor(persist, segDir, id)
+			if (!(marker.startsWith(segDir + '/') || marker.startsWith(segDir + '\\'))) continue
+			const staging = `${marker}${MARKER_STAGING_SUFFIX}`
+			try {
+				await rm(staging, { force: true })
+				await rename(marker, staging)
+				stagedMarkers.push({ id, marker, staging })
+			} catch (error) {
+				if (error?.code === 'ENOENT') continue
+				await Promise.allSettled(stagedMarkers.map((m) => rename(m.staging, m.marker)))
+				const busyErr = new Error(`路由标记文件正被占用（${String(error?.code ?? error?.message ?? error)}），未删除任何数据，请稍后重试。`)
+				busyErr.code = 'marker-busy'
+				throw busyErr
 			}
 		}
 	}
 
-	if (typeof sqlite.exists === 'function' && !(await sqlite.exists())) {
-		for (const id of sessionIds) out.set(id, { removedRows: 0, removedSegments: 0, removedColdFiles: 0 })
-		return out
+	const restoreStagedMarkers = async () => {
+		if (stagedMarkers.length > 0) {
+			await Promise.allSettled(stagedMarkers.map((m) => rename(m.staging, m.marker)))
+		}
 	}
 
-	const db = await sqlite.database()
-	const placeholders = sessionIds.map(() => '?').join(', ')
+	// Step 2: Single synchronous SQLite transaction (ZERO `await` inside).
+	const idsJson = JSON.stringify(sessionIds)
 	const coldArchivesToRemove = []
 	let deletedIds = []
 	let removedSegmentsCount = 0
 
-	db.exec('BEGIN IMMEDIATE')
-	try {
-		const presentRows = db.prepare(`SELECT session_id FROM sessions WHERE session_id IN (${placeholders})`).all(...sessionIds)
-		deletedIds = presentRows.map((r) => r.session_id)
+	const runSyncTx = () => {
+		db.exec('BEGIN IMMEDIATE')
+		try {
+			const presentRows = db.prepare(
+				`SELECT session_id FROM sessions WHERE session_id IN (SELECT value FROM json_each(?))`,
+			).all(idsJson)
+			deletedIds = presentRows.map((r) => r.session_id)
 
-		if (deletedIds.length > 0) {
-			const delPlaceholders = deletedIds.map(() => '?').join(', ')
-			db.prepare(`DELETE FROM sessions WHERE session_id IN (${delPlaceholders})`).run(...deletedIds)
+			if (deletedIds.length > 0) {
+				const delJson = JSON.stringify(deletedIds)
+				db.prepare(`DELETE FROM sessions WHERE session_id IN (SELECT value FROM json_each(?))`).run(delJson)
 
-			// Find every segment no longer referenced by ANY surviving session's ancestry.
-			const orphanSegRows = db.prepare(`
-				SELECT s.segment_id
-				FROM segments s
-				WHERE NOT EXISTS (
-					SELECT 1
-					FROM sessions sess
-					JOIN segment_paths sp ON sp.segment_id = sess.head_segment_id
-					WHERE sp.member_id = s.segment_id
-				)
-			`).all()
-			const orphanSegIds = orphanSegRows.map((r) => Number(r.segment_id)).filter(Number.isFinite)
+				// Find every segment no longer referenced by ANY surviving session's ancestry.
+				const orphanSegRows = db.prepare(`
+					SELECT s.segment_id
+					FROM segments s
+					WHERE NOT EXISTS (
+						SELECT 1
+						FROM sessions sess
+						JOIN segment_paths sp ON sp.segment_id = sess.head_segment_id
+						WHERE sp.member_id = s.segment_id
+					)
+				`).all()
+				const orphanSegIds = orphanSegRows.map((r) => Number(r.segment_id)).filter(Number.isFinite)
 
-			if (orphanSegIds.length > 0) {
-				const segPh = orphanSegIds.map(() => '?').join(', ')
+				if (orphanSegIds.length > 0) {
+					const segJson = JSON.stringify(orphanSegIds)
 
-				// Save exact trigger DDL before temporarily dropping append-only triggers.
-				const triggers = db.prepare(
-					`SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN ('events_no_delete', 'paths_no_delete') AND sql IS NOT NULL`,
-				).all()
-
-				const hasCold = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cold_segments'`).get() !== undefined
-				if (hasCold) {
-					for (const row of db.prepare(`SELECT archive FROM cold_segments WHERE segment_id IN (${segPh})`).all(...orphanSegIds)) {
-						if (typeof row?.archive === 'string' && row.archive !== '') coldArchivesToRemove.push(row.archive)
+					const hasCold = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cold_segments'`).get() !== undefined
+					if (hasCold) {
+						for (const row of db.prepare(`SELECT archive FROM cold_segments WHERE segment_id IN (SELECT value FROM json_each(?))`).all(segJson)) {
+							if (typeof row?.archive === 'string' && row.archive !== '') coldArchivesToRemove.push(row.archive)
+						}
+						db.prepare(`DELETE FROM cold_segments WHERE segment_id IN (SELECT value FROM json_each(?))`).run(segJson)
 					}
-					db.prepare(`DELETE FROM cold_segments WHERE segment_id IN (${segPh})`).run(...orphanSegIds)
-				}
 
-				// Clean every derived table registered in `derivations` (e.g. `llm_calls`).
-				const hasDerivations = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'derivations'`).get() !== undefined
-				if (hasDerivations) {
-					for (const d of db.prepare(`SELECT name FROM derivations`).all()) {
-						const tbl = d?.name
-						if (typeof tbl !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tbl)) continue
-						const tblExists = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`).get(tbl) !== undefined
-						if (!tblExists) continue
-						db.prepare(`DELETE FROM "${tbl}" WHERE segment_id IN (${segPh})`).run(...orphanSegIds)
+					// Clean every derived table registered in `derivations` (e.g. `llm_calls`).
+					const hasDerivations = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'derivations'`).get() !== undefined
+					if (hasDerivations) {
+						for (const d of db.prepare(`SELECT name FROM derivations`).all()) {
+							const tbl = d?.name
+							if (typeof tbl !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tbl)) continue
+							const tblExists = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`).get(tbl) !== undefined
+							if (!tblExists) continue
+							db.prepare(`DELETE FROM "${tbl}" WHERE segment_id IN (SELECT value FROM json_each(?))`).run(segJson)
+						}
 					}
+
+					for (const trig of triggers) {
+						db.exec(`DROP TRIGGER IF EXISTS "${trig.name}"`)
+					}
+
+					db.prepare(`DELETE FROM events WHERE segment_id IN (SELECT value FROM json_each(?))`).run(segJson)
+					// Official v3.sql has PRIMARY KEY(segment_id, member_id) WITHOUT ROWID and no `member_id` index;
+					// under normal ancestry invariants `member_id IN (orphan)` is a subset of `segment_id IN (orphan)`.
+					db.prepare(`DELETE FROM segment_paths WHERE segment_id IN (SELECT value FROM json_each(?))`).run(segJson)
+
+					// Delete segments leaf-first so `parent_id REFERENCES segments(segment_id)` always holds.
+					let remaining = orphanSegIds.slice()
+					while (remaining.length > 0) {
+						const remJson = JSON.stringify(remaining)
+						const leafRows = db.prepare(`
+							SELECT s.segment_id FROM segments s
+							WHERE s.segment_id IN (SELECT value FROM json_each(?))
+							  AND NOT EXISTS (SELECT 1 FROM segments c WHERE c.parent_id = s.segment_id)
+						`).all(remJson)
+						if (leafRows.length === 0) break
+						const leafIds = leafRows.map((r) => Number(r.segment_id))
+						const leafJson = JSON.stringify(leafIds)
+						db.prepare(`DELETE FROM segments WHERE segment_id IN (SELECT value FROM json_each(?))`).run(leafJson)
+						removedSegmentsCount += leafIds.length
+						const leafSet = new Set(leafIds)
+						remaining = remaining.filter((id) => !leafSet.has(id))
+					}
+
+					for (const trig of triggers) db.exec(trig.sql)
 				}
-
-				db.exec('DROP TRIGGER IF EXISTS events_no_delete')
-				db.exec('DROP TRIGGER IF EXISTS paths_no_delete')
-
-				db.prepare(`DELETE FROM events WHERE segment_id IN (${segPh})`).run(...orphanSegIds)
-				db.prepare(`DELETE FROM segment_paths WHERE segment_id IN (${segPh}) OR member_id IN (${segPh})`).run(...orphanSegIds, ...orphanSegIds)
-
-				// Delete segments leaf-first so `parent_id REFERENCES segments(segment_id)` always holds.
-				let remaining = orphanSegIds.slice()
-				while (remaining.length > 0) {
-					const remPh = remaining.map(() => '?').join(', ')
-					const leafRows = db.prepare(`
-						SELECT s.segment_id FROM segments s
-						WHERE s.segment_id IN (${remPh})
-						  AND NOT EXISTS (SELECT 1 FROM segments c WHERE c.parent_id = s.segment_id)
-					`).all(...remaining)
-					if (leafRows.length === 0) break
-					const leafIds = leafRows.map((r) => Number(r.segment_id))
-					const leafPh = leafIds.map(() => '?').join(', ')
-					db.prepare(`DELETE FROM segments WHERE segment_id IN (${leafPh})`).run(...leafIds)
-					removedSegmentsCount += leafIds.length
-					const leafSet = new Set(leafIds)
-					remaining = remaining.filter((id) => !leafSet.has(id))
-				}
-
-				for (const trig of triggers) db.exec(trig.sql)
 			}
+			db.exec('COMMIT')
+		} catch (error) {
+			try { db.exec('ROLLBACK') } catch {}
+			throw error
 		}
-		db.exec('COMMIT')
+	}
+
+	try {
+		if (typeof sqlite.afterCompaction === 'function') {
+			await sqlite.afterCompaction(runSyncTx)
+		} else {
+			runSyncTx()
+		}
 	} catch (error) {
-		try { db.exec('ROLLBACK') } catch {}
+		await restoreStagedMarkers()
+		if (isSqliteBusyError(error)) {
+			const busy = new Error('数据库正忙或被另一实例占用，请稍后重试。')
+			busy.code = 'sqlite-busy'
+			throw busy
+		}
 		throw error
 	}
 
-	// Post-commit filesystem cleanup: cold archives + `.segments/<hash>.json` route markers.
-	let removedColdFiles = 0
-	if (coldArchivesToRemove.length > 0 && typeof sqlite.archiveDirectory === 'string') {
-		const archiveRoot = resolve(sqlite.archiveDirectory)
-		for (const rel of coldArchivesToRemove) {
-			const full = resolve(archiveRoot, rel)
-			if (full.startsWith(archiveRoot + '/') || full.startsWith(archiveRoot + '\\')) {
-				if (await removeIfPresent(full)) removedColdFiles++
+	// Step 3: Post-commit non-blocking cleanup.
+	const warnings = []
+	const warnResidual = (sessionId, message) => {
+		const w = { sessionId, kind: 'residual-file', message }
+		warnings.push(w)
+		try { ctx.logger?.warn?.(`dsh-session-studio: ${message}`) } catch {}
+	}
+
+	const stagedById = new Map(stagedMarkers.map((m) => [m.id, m]))
+	for (const id of sessionIds) {
+		persist.publishedRoutes?.delete?.(id)
+		const staged = stagedById.get(id)
+		if (staged !== undefined) {
+			try {
+				await removeIfPresent(staged.staging)
+			} catch (error) {
+				warnResidual(id, `清理临时路由标记失败：${staged.staging} (${String(error?.message ?? error)})`)
+			}
+		}
+		// Re-check for any late `.json` marker recreated by a slow-path `publish()` that landed after COMMIT.
+		if (segDir !== undefined) {
+			const marker = markerPathFor(persist, segDir, id)
+			if (marker.startsWith(segDir + '/') || marker.startsWith(segDir + '\\')) {
+				try {
+					if (await removeIfPresent(marker)) {
+						persist.publishedRoutes?.delete?.(id)
+					}
+				} catch (error) {
+					warnResidual(id, `清理晚到路由标记失败：${marker} (${String(error?.message ?? error)})`)
+				}
 			}
 		}
 	}
 
-	const segDir = typeof persist.directory === 'string' ? resolve(persist.directory) : undefined
-	for (const id of sessionIds) {
-		persist.publishedRoutes?.delete?.(id)
-		if (segDir !== undefined) {
-			const marker = typeof persist.markerPath === 'function'
-				? resolve(persist.markerPath(id))
-				: resolve(segDir, `${createHash('sha256').update(id).digest('hex')}.json`)
-			if (marker.startsWith(segDir + '/') || marker.startsWith(segDir + '\\')) {
-				try { await removeIfPresent(marker) } catch {}
+	let removedColdFiles = 0
+	if (coldArchivesToRemove.length > 0 && typeof sqlite.archiveDirectory === 'string') {
+		const archiveRoot = resolve(sqlite.archiveDirectory)
+		for (const name of coldArchivesToRemove) {
+			const fileName = name.endsWith('.jsonl.zst') ? name : `${name}.jsonl.zst`
+			const full = resolve(archiveRoot, fileName)
+			if (!(full.startsWith(archiveRoot + '/') || full.startsWith(archiveRoot + '\\'))) continue
+			try {
+				if (await removeIfPresent(full)) removedColdFiles++
+			} catch (error) {
+				warnResidual(deletedIds[0] ?? sessionIds[0], `清理冷归档文件失败：${full} (${String(error?.message ?? error)})`)
 			}
 		}
 	}
@@ -319,6 +625,7 @@ async function deleteSqliteSessions(ctx, sessionIds) {
 			removedRows: deletedSet.has(id) ? 1 : 0,
 			removedSegments: deletedSet.has(id) ? removedSegmentsCount : 0,
 			removedColdFiles: deletedSet.has(id) ? removedColdFiles : 0,
+			warnings: warnings.filter((w) => w.sessionId === id),
 		})
 	}
 	return out
@@ -389,7 +696,7 @@ function createCorpusIndex(ctx) {
 					? dirname(snapshotOrHeader.location.path)
 					: undefined
 			if (resolvedDir !== undefined) index.dirById.set(id, resolvedDir)
-			if (header.origin === 'subagent' && typeof header.parentSession === 'string') {
+			if (isChildOrigin(header.origin) && typeof header.parentSession === 'string') {
 				let set = index.childrenByParent.get(header.parentSession)
 				if (set === undefined) {
 					set = new Set()
@@ -827,7 +1134,7 @@ function sleep(ms) {
  */
 async function removeIfPresent(path) {
 	if (!(await exists(path))) return false
-	await rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+	await rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 })
 	return true
 }
 
@@ -925,209 +1232,18 @@ async function writeState(state) {
 }
 
 /**
- * Destroy one session's durable bytes.
- *
- * The original directory and cache file are REMOVED, which is what takes the
- * row out: the persistence backend finds sessions by walking
- * `<sessions>/<project>/<session>/`, so a session whose directory is gone from
- * that tree is simply not listed. Unlike a move to the trash, nothing is kept,
- * so this is irreversible — which is exactly what the row menu promises.
+ * Destroy one session's durable bytes by delegating to the unified batch
+ * pipeline (`destroyBatch`), eliminating drift between single and batch paths.
  *
  * @param ctx - the plugin context.
  * @param sessionId - the session to destroy.
  * @returns what was removed, for the response and the tests.
  */
 async function destroySession(ctx, sessionId) {
-	const index = ctx?.[Symbol.for('dsh-session-studio.corpusIndex')]
-	const knownDir = index?.home === dshHome() ? index.dirById?.get?.(encodeSegment(sessionId)) ?? index.dirById?.get?.(sessionId) : undefined
-	const cachePath = projectionCachePath(sessionId)
-	const snapshotDir = rewindSnapshotDir(sessionId)
-
-	// Locate session directories (O(1) stat via index when known, parallel scan otherwise)
-	// concurrently with cache and snapshot existence probes.
-	const locateDirs = async () => {
-		if (typeof knownDir === 'string') {
-			try {
-				if ((await stat(knownDir)).isDirectory()) return [knownDir]
-			} catch {
-				// Index path vanished; fall through to scan.
-			}
-		}
-		return findSessionDirs(sessionId)
-	}
-	const [dirs, cacheExisted, snapshotExisted] = await Promise.all([
-		locateDirs(),
-		exists(cachePath),
-		exists(snapshotDir),
-	])
-
-	// DSH 0.3.x SQLite detection: when no JSONL directory exists on disk, check
-	// whether this session lives inside SQLite storage. If the live SQLite store
-	// handle is exposed, delete it atomically after eviction; otherwise refuse
-	// cleanly with 409 `sqlite-session`.
-	let isSqlite = false
-	if (dirs.length === 0) {
-		let snap = index?.home === dshHome() ? index.snapshotById?.get?.(sessionId) : undefined
-		if (snap === undefined) {
-			try {
-				snap = await ctx.get('sessionPersistence')?.stat?.(sessionId)
-			} catch {
-				snap = undefined
-			}
-		}
-		if (snap !== undefined && snap !== null
-			&& (snap.location?.kind === 'sqlite' || (typeof snap.eventCount === 'number' && snap.location === undefined))) {
-			isSqlite = true
-			if (typeof ctx.get('sessionPersistence')?.sqlite?.database !== 'function') {
-				const error = new Error(
-					`会话 ${sessionId} 保存在新版 DSH 的数据库存储中，当前宿主未暴露数据库句柄，无法安全删除。请先使用归档功能。`,
-				)
-				error.code = 'sqlite-session'
-				throw error
-			}
-		}
-	}
-
-	const wasLive = isLive(ctx, sessionId)
-
-	// Detect the host's projection-cache KV table (`dsh-storage-domain`, identical
-	// in DSH 0.2.x and 0.3.x). When present, `table.delete(id)` queues behind the
-	// synchronous `session/disposed` flush on the exact same FIFO write chain —
-	// zero blind 300 ms sleep, zero race window, and clears the in-memory table too.
-	let projTable
-	try {
-		const fromSvc = ctx.get('sessionProjectionCache')?.table
-		if (typeof fromSvc?.delete === 'function') projTable = fromSvc
-	} catch {}
-	if (projTable === undefined) {
-		try {
-			const fromDom = ctx.get('storageDomain')?.get?.('session_projcache')?.table?.('sessions')
-			if (typeof fromDom?.delete === 'function') projTable = fromDom
-		} catch {}
-	}
-	const hasProjBarrier = projTable !== undefined
-
-	// EVICT FIRST, then delete. This is the step that actually removes the row,
-	// and it must run before the files go: `detachEntered` emits
-	// `session/disposed`, whose listeners can flush the session, and a flush
-	// after the delete would recreate the log directory at the ORIGINAL path,
-	// leaving a live-looking row for a session whose bytes are gone.
-	const eviction = await evictFromLiveStore(ctx, sessionId)
-
-	if (!isSqlite && dirs.length === 0 && cacheExisted === false && snapshotExisted === false) {
-		let revivedDirs = 0
-		let revivedCache = false
-		if (eviction.evicted === true) {
-			if (hasProjBarrier) {
-				let deletedFromTable = false
-				try {
-					deletedFromTable = (await projTable.delete(sessionId)) === true
-				} catch {
-					deletedFromTable = false
-				}
-				const strayRemoved = await removeIfPresent(cachePath)
-				revivedCache = deletedFromTable || strayRemoved
-				const rescan = await findSessionDirs(sessionId)
-				const dirResults = await Promise.all(rescan.map((dir) => removeIfPresent(dir)))
-				for (const ok of dirResults) if (ok) revivedDirs++
-			} else {
-				await sleep(reapWindowMs())
-				const [rescan, cacheGone] = await Promise.all([
-					findSessionDirs(sessionId),
-					removeIfPresent(cachePath),
-				])
-				const dirResults = await Promise.all(rescan.map((dir) => removeIfPresent(dir)))
-				for (const ok of dirResults) if (ok) revivedDirs++
-				revivedCache = cacheGone
-			}
-		}
-		const [removedSnapshots, released] = await Promise.all([
-			removeIfPresent(snapshotDir),
-			releaseRegistryReferences(ctx, sessionId),
-		])
-		index?.remove?.(sessionId)
-		const announced = announceRemoval(ctx, sessionId)
-		return {
-			sessionId, removedDirs: 0, removedSqlite: false, removedCache: revivedCache,
-			removedSnapshots, evicted: eviction.evicted, eviction: eviction.reason,
-			released, announced, wasLive, alreadyGone: true,
-			revived: revivedDirs > 0 || revivedCache, revivedDirs, revivedCache,
-		}
-	}
-
-	let removedDirs = 0
-	let removedSqlite = false
-	let removedCache = false
-	let removedSnapshots = false
-	let revivedDirs = 0
-	let revivedCache = false
-	let released = []
-
-	if (isSqlite && typeof deleteSqliteSessions === 'function') {
-		const sqRes = (await deleteSqliteSessions(ctx, [sessionId])).get(sessionId)
-		removedSqlite = (sqRes?.removedRows ?? 0) > 0
-	}
-
-	if (hasProjBarrier) {
-		// Deterministic FIFO path: overlap directory removal, snapshot removal,
-		// FIFO cache delete (runs strictly after dispose flush!), and registry release.
-		const [dirResults, tableDeleted, snapRemoved, regReleased] = await Promise.all([
-			Promise.all(dirs.map((dir) => removeIfPresent(dir))),
-			(async () => {
-				try {
-					return (await projTable.delete(sessionId)) === true
-				} catch {
-					return false
-				}
-			})(),
-			removeIfPresent(snapshotDir),
-			releaseRegistryReferences(ctx, sessionId),
-		])
-		for (const ok of dirResults) if (ok) removedDirs++
-		// Clean any out-of-band cache file that wasn't tracked in the table's memory map.
-		const strayRemoved = await removeIfPresent(cachePath)
-		removedCache = tableDeleted || strayRemoved || cacheExisted
-		removedSnapshots = snapRemoved
-		released = regReleased
-		if (eviction.evicted === true) {
-			// Verify no log directory was recreated while writer.close() drained (~0.1 ms).
-			const postDirs = await Promise.all(dirs.map((dir) => removeIfPresent(dir)))
-			for (const ok of postDirs) if (ok) revivedDirs++
-		}
-	} else {
-		// Fallback path when the host does not expose the storage-domain table:
-		// remove concurrently, then wait the grace window once if evicted.
-		const [dirResults, cacheRemoved, snapRemoved] = await Promise.all([
-			Promise.all(dirs.map((dir) => removeIfPresent(dir))),
-			removeIfPresent(cachePath),
-			removeIfPresent(snapshotDir),
-		])
-		for (const ok of dirResults) if (ok) removedDirs++
-		removedCache = cacheRemoved
-		removedSnapshots = snapRemoved
-
-		if (eviction.evicted === true) {
-			await sleep(reapWindowMs())
-			const [postDirs, postCache] = await Promise.all([
-				Promise.all(dirs.map((dir) => removeIfPresent(dir))),
-				removeIfPresent(cachePath),
-			])
-			for (const ok of postDirs) if (ok) revivedDirs++
-			if (postCache) revivedCache = true
-		}
-
-		released = await releaseRegistryReferences(ctx, sessionId)
-	}
-
-	index?.remove?.(sessionId)
-	const announced = announceRemoval(ctx, sessionId)
-
-	return {
-		sessionId, removedDirs, removedSqlite, removedCache, removedSnapshots,
-		evicted: eviction.evicted, eviction: eviction.reason, flushed: eviction.flushed === true,
-		released, announced, wasLive, alreadyGone: false,
-		revived: revivedDirs > 0 || revivedCache, revivedDirs, revivedCache,
-	}
+	const out = await destroyBatch(ctx, [sessionId])
+	const res = out.get(sessionId)
+	if (res?.error !== undefined) throw res.error
+	return res
 }
 
 /**
@@ -1313,6 +1429,13 @@ async function releaseRegistryReferences(ctx, sessionId) {
 		)
 	}
 	await Promise.all(tasks)
+	// Clear `workspaceRegistry.headers` cache so `sessionKnown(id)` stops returning
+	// stale true positives after deletion (DSH 0.4.x).
+	try {
+		if (typeof registry.headers?.delete === 'function') registry.headers.delete(sessionId)
+	} catch {
+		// Optional internal map.
+	}
 	return released
 }
 
@@ -1427,10 +1550,33 @@ async function sessionHeader(ctx, sessionId) {
  */
 async function refuseSubagent(ctx, sessionId) {
 	const header = await sessionHeader(ctx, sessionId)
-	if (header?.origin !== 'subagent') return
+	if (!isChildOrigin(header?.origin)) return
 	const parent = typeof header.parentSession === 'string' ? header.parentSession : undefined
+
+	// If the parent ancestor is already gone from persistence & live stores,
+	// this child is an orphan and may be deleted directly.
+	if (parent !== undefined) {
+		let cur = header
+		const seen = new Set()
+		let hasSurvivingParent = false
+		while (typeof cur?.parentSession === 'string') {
+			if (seen.has(cur.id)) break
+			seen.add(cur.id)
+			const p = await sessionHeader(ctx, cur.parentSession)
+			if (p === undefined) {
+				hasSurvivingParent = false
+				break
+			}
+			hasSurvivingParent = true
+			if (!isChildOrigin(p.origin)) break
+			cur = p
+		}
+		if (!hasSurvivingParent) return
+	}
+
+	const label = header.origin === 'side' ? '侧边对话（side）' : '子代理（subagent）'
 	const error = new Error(
-		'这是一个子代理（subagent）会话，不能删除。'
+		`这是一个${label}会话，不能直接删除。`
 		+ (parent === undefined ? '' : '它属于会话 ' + parent + '；')
 		+ '删除会让侧边对话标签页或父会话残留一个打不开的孤儿。请改为删除它的父会话。',
 	)
@@ -1528,7 +1674,7 @@ async function findSubagentDescendants(ctx, sessionId) {
 			if (Array.isArray(listed)) {
 				for (const snapshot of listed) {
 					const header = snapshot?.header ?? snapshot
-					if (header?.origin !== 'subagent' || typeof header.parentSession !== 'string') continue
+					if (!isChildOrigin(header?.origin) || typeof header.parentSession !== 'string') continue
 					let set = persistedByParent.get(header.parentSession)
 					if (set === undefined) {
 						set = new Set()
@@ -1542,12 +1688,12 @@ async function findSubagentDescendants(ctx, sessionId) {
 		}
 	}
 
-	// Overlay live in-memory subagents (captures unmaterialized children with no directory yet).
+	// Overlay live in-memory child sessions (captures unmaterialized children with no directory yet).
 	const liveByParent = new Map()
 	try {
 		for (const liveSession of ctx.get('sessions')?.list?.() ?? []) {
 			const header = liveSession?.header
-			if (header?.origin !== 'subagent' || typeof header.parentSession !== 'string') continue
+			if (!isChildOrigin(header?.origin) || typeof header.parentSession !== 'string') continue
 			let set = liveByParent.get(header.parentSession)
 			if (set === undefined) {
 				set = new Set()
@@ -1599,6 +1745,37 @@ async function findSubagentDescendants(ctx, sessionId) {
  * @param sessionId - the session to destroy.
  * @returns the parent's result plus what happened to each child.
  */
+/**
+ * Compute parent->child depth for a list of descendant ids rooted at `rootId`
+ * so eviction and JSONL deletion always execute strictly deepest-first.
+ */
+async function computeDescendantDepths(ctx, rootId, childIds) {
+	const depths = new Map()
+	depths.set(rootId, 0)
+	const remaining = new Set(childIds)
+	const index = ctx?.[Symbol.for('dsh-session-studio.corpusIndex')]
+	const parentOf = new Map()
+	for (const cid of childIds) {
+		const hdr = ctx.get('sessions')?.get?.(cid)?.header ?? index?.headersById?.get?.(cid)
+		if (typeof hdr?.parentSession === 'string') parentOf.set(cid, hdr.parentSession)
+	}
+	let changed = true
+	while (remaining.size > 0 && changed) {
+		changed = false
+		for (const cid of [...remaining]) {
+			const pid = parentOf.get(cid)
+			if (pid !== undefined && depths.has(pid)) {
+				depths.set(cid, depths.get(pid) + 1)
+				remaining.delete(cid)
+				changed = true
+			}
+		}
+	}
+	// Fallback for any child discovered via subagentCatalog without a parentSession link.
+	for (const cid of remaining) depths.set(cid, 1)
+	return depths
+}
+
 async function purgeSession(ctx, sessionId) {
 	const index = ctx?.[Symbol.for('dsh-session-studio.corpusIndex')]
 	if (typeof index?.sync === 'function') await index.sync()
@@ -1611,184 +1788,61 @@ async function purgeSession(ctx, sessionId) {
 		throw error
 	}
 
-	// Refuse a subagent-origin session — which includes every Side Chat thread —
-	// before anything is touched. The sidebar hides those rows, so the plugin's
-	// own menu is unreachable on them, but the route is not: a guard that lives
-	// only in the UI is not a guard.
+	// Refuse a child-origin session (subagent or native side chat) when its
+	// parent ancestor is still alive. Orphans whose parent is gone may be deleted.
 	await refuseSubagent(ctx, sessionId)
 
 	// Collect the descendants BEFORE the parent is evicted: the in-memory
 	// projection is gone once the parent leaves the store.
 	const children = await findSubagentDescendants(ctx, sessionId)
 
-	const result = await destroySession(ctx, sessionId)
+	if (children.length === 0) {
+		const result = await destroySession(ctx, sessionId)
+		return { ...result, cascaded: [] }
+	}
 
-	if (children.length === 0) return { ...result, cascaded: [] }
-
-	// Phase 1: check all children's activity concurrently.
+	// Gate all children concurrently before touching any durable state.
 	const childStates = await Promise.all(children.map(async (child) => {
 		try {
 			const childActivity = await sessionActivity(ctx, child)
-			if (childActivity.length > 0) {
-				return { child, running: true }
-			}
+			if (childActivity.length > 0) return { child, running: true }
 			return { child, running: false }
 		} catch (error) {
 			return { child, error }
 		}
 	}))
 
-	// Phase 2: destroy idle children concurrently (using batch FIFO projcache delete
-	// + SQLite batch transaction when available, or sharing one reap window on legacy hosts).
 	const idleChildren = childStates.filter((s) => !s.running && s.error === undefined).map((s) => s.child)
-	const outcomesById = new Map()
-	if (idleChildren.length === 1) {
-		const only = idleChildren[0]
-		try {
-			const childResult = await destroySession(ctx, only)
-			outcomesById.set(only, { sessionId: only, removed: true, removedDirs: childResult.removedDirs, removedSqlite: childResult.removedSqlite === true })
-		} catch (error) {
-			outcomesById.set(only, { sessionId: only, removed: false, reason: String(error?.message ?? error) })
-		}
-	} else if (idleChildren.length > 1) {
-		let projTable
-		try {
-			const fromSvc = ctx.get('sessionProjectionCache')?.table
-			if (typeof fromSvc?.deleteMany === 'function') projTable = fromSvc
-		} catch {}
-		if (projTable === undefined) {
-			try {
-				const fromDom = ctx.get('storageDomain')?.get?.('session_projcache')?.table?.('sessions')
-				if (typeof fromDom?.deleteMany === 'function') projTable = fromDom
-			} catch {}
-		}
-		const prepared = await Promise.all(idleChildren.map(async (cid) => {
-			const knownDir = index?.home === dshHome() ? index.dirById?.get?.(encodeSegment(cid)) ?? index.dirById?.get?.(cid) : undefined
-			let dirs
-			if (typeof knownDir === 'string') {
-				try {
-					dirs = (await stat(knownDir)).isDirectory() ? [knownDir] : await findSessionDirs(cid)
-				} catch {
-					dirs = await findSessionDirs(cid)
-				}
-			} else {
-				dirs = await findSessionDirs(cid)
-			}
-			let isSqlite = false
-			if (dirs.length === 0) {
-				let snap = index?.home === dshHome() ? index.snapshotById?.get?.(cid) : undefined
-				if (snap === undefined) {
-					try { snap = await ctx.get('sessionPersistence')?.stat?.(cid) } catch { snap = undefined }
-				}
-				if (snap !== undefined && snap !== null
-					&& (snap.location?.kind === 'sqlite' || (typeof snap.eventCount === 'number' && snap.location === undefined))) {
-					isSqlite = true
-				}
-			}
-			return { cid, dirs, isSqlite, cachePath: projectionCachePath(cid), snapshotDir: rewindSnapshotDir(cid) }
-		}))
-		const hasSqliteHandle = typeof ctx.get('sessionPersistence')?.sqlite?.database === 'function'
-		const validPrepared = []
-		for (const p of prepared) {
-			if (p.isSqlite && !hasSqliteHandle) {
-				outcomesById.set(p.cid, { sessionId: p.cid, removed: false, reason: `会话 ${p.cid} 保存在新版数据库中，当前宿主未暴露数据库句柄。` })
-			} else {
-				validPrepared.push(p)
-			}
-		}
-		if (validPrepared.length > 0) {
-			const evictions = await Promise.all(validPrepared.map((p) => evictFromLiveStore(ctx, p.cid)))
-			const sqliteIds = validPrepared.filter((p) => p.isSqlite).map((p) => p.cid)
-			let sqliteOut = new Map()
-			if (sqliteIds.length > 0 && typeof deleteSqliteSessions === 'function') {
-				try {
-					sqliteOut = await deleteSqliteSessions(ctx, sqliteIds)
-				} catch (error) {
-					for (const sid of sqliteIds) sqliteOut.set(sid, { error })
-				}
-			}
-			if (projTable !== undefined) {
-				const [rmOutcomes] = await Promise.all([
-					Promise.all(validPrepared.map(async (p, idx) => {
-						const sq = sqliteOut.get(p.cid)
-						if (sq?.error !== undefined) return { cid: p.cid, error: sq.error }
-						try {
-							const [dirRes] = await Promise.all([
-								Promise.all(p.dirs.map((d) => removeIfPresent(d))),
-								removeIfPresent(p.snapshotDir),
-								releaseRegistryReferences(ctx, p.cid),
-							])
-							let removedDirs = 0
-							for (const ok of dirRes) if (ok) removedDirs++
-							return { cid: p.cid, dirs: p.dirs, evicted: evictions[idx].evicted, removedDirs, removedSqlite: (sq?.removedRows ?? 0) > 0 }
-						} catch (error) {
-							return { cid: p.cid, error }
-						}
-					})),
-					projTable.deleteMany(validPrepared.map((p) => p.cid)).catch(() => 0),
-				])
-				await Promise.all(rmOutcomes.map(async (o) => {
-					if (o.error !== undefined) {
-						outcomesById.set(o.cid, { sessionId: o.cid, removed: false, reason: String(o.error?.message ?? o.error) })
-						return
-					}
-					await removeIfPresent(projectionCachePath(o.cid))
-					if (o.evicted === true && o.dirs.length > 0) {
-						await Promise.all(o.dirs.map((d) => removeIfPresent(d)))
-					}
-					index?.remove?.(o.cid)
-					announceRemoval(ctx, o.cid)
-					outcomesById.set(o.cid, { sessionId: o.cid, removed: true, removedDirs: o.removedDirs, removedSqlite: o.removedSqlite })
-				}))
-			} else {
-				const rmOutcomes = await Promise.all(validPrepared.map(async (p, idx) => {
-					const sq = sqliteOut.get(p.cid)
-					if (sq?.error !== undefined) return { cid: p.cid, error: sq.error }
-					try {
-						const [dirRes] = await Promise.all([
-							Promise.all(p.dirs.map((d) => removeIfPresent(d))),
-							removeIfPresent(p.cachePath),
-							removeIfPresent(p.snapshotDir),
-						])
-						let removedDirs = 0
-						for (const ok of dirRes) if (ok) removedDirs++
-						return { ...p, evicted: evictions[idx].evicted, removedDirs, removedSqlite: (sq?.removedRows ?? 0) > 0 }
-					} catch (error) {
-						return { ...p, error }
-					}
-				}))
-				const anyEvicted = rmOutcomes.some((o) => o.error === undefined && o.evicted === true)
-				if (anyEvicted) {
-					await sleep(reapWindowMs())
-					await Promise.all(rmOutcomes.filter((o) => o.error === undefined && o.evicted === true).map(async (o) => {
-						const targets = o.dirs.length > 0 ? o.dirs : await findSessionDirs(o.cid)
-						await Promise.all([
-							...targets.map((d) => removeIfPresent(d)),
-							removeIfPresent(o.cachePath),
-						])
-					}))
-				}
-				await Promise.all(rmOutcomes.map(async (o) => {
-					if (o.error !== undefined) {
-						outcomesById.set(o.cid, { sessionId: o.cid, removed: false, reason: String(o.error?.message ?? o.error) })
-						return
-					}
-					await releaseRegistryReferences(ctx, o.cid)
-					index?.remove?.(o.cid)
-					announceRemoval(ctx, o.cid)
-					outcomesById.set(o.cid, { sessionId: o.cid, removed: true, removedDirs: o.removedDirs, removedSqlite: o.removedSqlite })
-				}))
-			}
-		}
-	}
+	const depths = await computeDescendantDepths(ctx, sessionId, idleChildren)
+
+	// Run parent + all idle children through the SINGLE unified pipeline:
+	// - Evict & delete JSONL strictly deepest-first (`depth` DESC)
+	// - Merge parent + all idle SQLite children into ONE atomic SQLite transaction
+	const batchOut = await destroyBatch(ctx, [sessionId, ...idleChildren], {
+		depths,
+		cascadeIds: new Set(idleChildren),
+	})
+
+	const parentOutcome = batchOut.get(sessionId)
+	if (parentOutcome?.error !== undefined) throw parentOutcome.error
 
 	const cascaded = childStates.map((s) => {
 		if (s.running) return { sessionId: s.child, removed: false, reason: '这个子会话仍在运行，已跳过它的删除。' }
 		if (s.error !== undefined) return { sessionId: s.child, removed: false, reason: String(s.error?.message ?? s.error) }
-		return outcomesById.get(s.child)
+		const out = batchOut.get(s.child)
+		if (out?.error !== undefined) {
+			return { sessionId: s.child, removed: false, reason: String(out.error?.message ?? out.error) }
+		}
+		return {
+			sessionId: s.child,
+			removed: true,
+			removedDirs: out?.removedDirs ?? 0,
+			removedSqlite: out?.removedSqlite === true,
+			...(Array.isArray(out?.warnings) && out.warnings.length > 0 ? { warnings: out.warnings } : {}),
+		}
 	})
 
-	return { ...result, cascaded }
+	return { ...parentOutcome, cascaded }
 }
 
 /**
@@ -1824,11 +1878,18 @@ async function readSessionId(request) {
  */
 function failureOf(error) {
 	const code = typeof error?.code === 'string' ? error.code : 'purge-failed'
-	// 409 for refusals: the request was well-formed, but the session state forbids
-	// the operation (running work, subagent origin, or unavailable SQLite handle).
+	// 409 for refusals: the request was well-formed, but the session or database
+	// state forbids the operation right now.
 	const status = code === 'bad-request'
 		? 400
-		: code === 'session-running' || code === 'subagent-session' || code === 'sqlite-session'
+		: code === 'session-running'
+			|| code === 'subagent-session'
+			|| code === 'sqlite-session'
+			|| code === 'marker-busy'
+			|| code === 'sqlite-busy'
+			|| code === 'sqlite-not-ready'
+			|| code === 'sqlite-unsupported'
+			|| code === 'sqlite-trigger-unknown'
 			? 409
 			: code === 'session-not-found' ? 404 : 500
 	return {
@@ -1861,6 +1922,54 @@ export function apply(ctx) {
 			if (session?.header !== undefined) index.add(session.header)
 		}), 'dsh-session-studio: corpus index live updates')
 	}
+
+	// Fire-and-forget startup sweep for leftover `*.studio-deleting` markers (delete-only, never restore).
+	void cleanupStaleMarkerStaging(ctx)
+
+	ctx.effect(() => ctx.connection.fetch.register({
+		path: EXPORT_ZIP_ROUTE,
+		methods: ['POST'],
+		requestBody: 'buffered',
+		fetch: async (request) => {
+			try {
+				const body = await readBody(request)
+				const ids = Array.isArray(body?.sessionIds) ? body.sessionIds.filter(isSessionId) : []
+				if (ids.length === 0) throw badRequest('请求缺少合法的 sessionIds。')
+				if (ids.length > MAX_DELETE_MANY) {
+					throw badRequest(`单次最多导出 ${MAX_DELETE_MANY} 个会话。`)
+				}
+				const mode = body?.mode === 'full' ? 'full' : 'qa'
+				const titles = typeof body?.titles === 'object' && body.titles !== null ? body.titles : {}
+				const frontmatter = body?.frontmatter === true
+				const exported = await exportSessions(ctx, ids, { mode, titles, frontmatter })
+
+				const zipEntries = exported.files.map((f) => ({ filename: f.filename, content: f.markdown }))
+				if (exported.errors.length > 0) {
+					const errLines = exported.errors.map((e) => `${e.sessionId}\t${e.message}`).join('\n') + '\n'
+					zipEntries.push({ filename: '_export-errors.txt', content: errLines })
+				}
+				const zipBytes = buildZipBuffer(zipEntries)
+
+				const d = new Date()
+				const pad = (n) => String(n).padStart(2, '0')
+				const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`
+				const failedIds = exported.errors.map((e) => e.sessionId).filter(isSessionId).slice(0, 40)
+
+				return new Response(zipBytes, {
+					status: 200,
+					headers: {
+						'Content-Type': 'application/zip',
+						'Content-Disposition': `attachment; filename="deepseek-sessions-${stamp}.zip"`,
+						'X-DSH-Export-Failed': failedIds.join(','),
+						'X-DSH-Export-Failed-Count': String(exported.errors.length),
+					},
+				})
+			} catch (error) {
+				const { status, body } = failureOf(error)
+				return Response.json(body, { status })
+			}
+		},
+	}), 'dsh-session-studio: export zip route')
 
 	ctx.effect(() => ctx.connection.fetch.register({
 		path: DELETE_ROUTE,
@@ -1913,11 +2022,12 @@ export function apply(ctx) {
 async function runAction(ctx, action, body) {
 	switch (action) {
 		case 'list': {
-			const [sessions, state, workspaces, snapScan] = await Promise.all([
+			const [sessions, state, workspaces, snapScan, sqliteStorage] = await Promise.all([
 				listSessionsForUi(ctx, { refreshSizes: body?.refresh === true }),
 				readState(),
 				inspectWorkspaces(ctx),
 				scanRewindSnapshots(),
+				readSqliteStorageInfo(ctx),
 			])
 			const storedSet = new Set(sessions.map((s) => s.sessionId))
 			for (const row of sessions) {
@@ -1935,6 +2045,7 @@ async function runAction(ctx, action, body) {
 				sessions,
 				settings: state.settings,
 				workspaces,
+				sqliteStorage,
 				rewindSnapshots: {
 					totalBytes: snapScan.totalBytes,
 					sessionCount: snapScan.bytesBySession.size,
@@ -1942,6 +2053,9 @@ async function runAction(ctx, action, body) {
 					orphanBytes: orphanSnapBytes,
 				},
 			}
+		}
+		case 'compactSqlite': {
+			return compactSqliteStorage(ctx)
 		}
 		case 'inspect': {
 			if (!isSessionId(body?.sessionId)) throw badRequest('请求缺少合法的 sessionId。')
@@ -2012,7 +2126,8 @@ async function runAction(ctx, action, body) {
 			}
 			const mode = body?.mode === 'full' ? 'full' : 'qa'
 			const titles = typeof body?.titles === 'object' && body.titles !== null ? body.titles : {}
-			return exportSessions(ctx, ids, { mode, titles })
+			const frontmatter = body?.frontmatter === true
+			return exportSessions(ctx, ids, { mode, titles, frontmatter })
 		}
 		case 'batchArchive': {
 			const ids = Array.isArray(body?.sessionIds) ? body.sessionIds.filter(isSessionId) : []
@@ -2073,7 +2188,7 @@ async function readBody(request) {
  * @returns true when the subagent belongs to no surviving non-subagent parent.
  */
 function isOrphanSubagent(header, headersById) {
-	if (header?.origin !== 'subagent') return false
+	if (!isChildOrigin(header?.origin)) return false
 	let cur = header
 	const seen = new Set()
 	while (typeof cur?.parentSession === 'string') {
@@ -2081,7 +2196,7 @@ function isOrphanSubagent(header, headersById) {
 		seen.add(cur.id)
 		const parent = headersById.get(cur.parentSession)
 		if (parent === undefined) return true
-		if (parent.origin !== 'subagent') return false
+		if (!isChildOrigin(parent.origin)) return false
 		cur = parent
 	}
 	return false
@@ -2242,37 +2357,40 @@ async function listOrphanedSubagents(ctx) {
 }
 
 /**
- * Destroy a batch of idle sessions using a phased concurrent pipeline:
- * 1. Locate directories (O(1) via index) + check SQLite guard + check artifacts
- * 2. Evict all live sessions concurrently (flush -> detachEntered)
- * 3. Remove directories/snapshots concurrently + clear projection caches in ONE
- *    FIFO `deleteMany` barrier (or ONE shared reap window on legacy hosts) +
- *    release registry references concurrently (skipping unrelated workspaces)
- * 4. Prune corpus index + emit `api-session/removed`
+ * Unified deletion pipeline for single, cascaded, orphan-sweep, and bulk deletes.
+ *
+ * Guarantees:
+ * 1. Accurate SQLite detection via `detectSqliteSession` (authoritative snapshot,
+ *    `publishedRoutes`, and marker presence — never gated on `dirs.length === 0`).
+ * 2. All SQLite concurrency gates (`creating`, `pendingCreates`, `writers`,
+ *    non-closing `handles` Set, `warming`) checked BEFORE any eviction or marker rename.
+ * 3. Eviction & JSONL deletion execute strictly deepest-first (`depth` DESC).
+ * 4. All valid SQLite targets in the call (parent + idle children) merge into
+ *    ONE atomic Pre-stage 2PC transaction; if it rolls back, NONE of those
+ *    failed SQLite targets have their legacy dirs deleted or report success.
+ * 5. Unconditional `findSessionDirs` rescan on ALL `evicted === true` targets.
+ * 6. After successful deletion, notifies `persist.notifyFlushed?.(id)` and
+ *    synchronously calls `persist.drainFlushed?.()` (no `await`).
  *
  * @param ctx - the plugin context.
  * @param ids - distinct, already activity-gated session ids to destroy.
+ * @param options.depths - optional Map of `sessionId -> depth` (0 = root).
  * @returns Map of `sessionId -> destroyResult | { error }`.
  */
-async function destroyBatch(ctx, ids) {
+async function destroyBatch(ctx, ids, { depths } = {}) {
 	const out = new Map()
 	if (ids.length === 0) return out
-	if (ids.length === 1) {
-		try {
-			out.set(ids[0], await destroySession(ctx, ids[0]))
-		} catch (error) {
-			out.set(ids[0], { error })
-		}
-		return out
-	}
 
-	const index = ctx?.[CORPUS_INDEX_KEY]
+	const index = ctx?.[Symbol.for('dsh-session-studio.corpusIndex')]
 	const projTable = projectionCacheTable(ctx)
+	const hasProjBarrier = typeof projTable?.delete === 'function'
 	const hasBatchProjBarrier = typeof projTable?.deleteMany === 'function'
+	const backend = sqliteBackend(ctx)
+	const hasSqliteHandle = backend !== undefined
+	const persist = ctx.get('sessionPersistence')
 
-	const hasSqliteHandle = sqliteBackend(ctx) !== undefined
-
-	// Phase 1: locate dirs, detect SQLite sessions, probe cache/snapshot existence.
+	// Phase 1: locate dirs, detect SQLite authoritatively, probe cache/snapshot existence,
+	// and check SQLite concurrency gates before touching any state.
 	const prepared = await mapLimited(ids, IO_CONCURRENCY, async (sessionId) => {
 		try {
 			const knownDir = index?.home === dshHome()
@@ -2288,24 +2406,25 @@ async function destroyBatch(ctx, ids) {
 				}
 				return findSessionDirs(sessionId)
 			}
-			const [dirs, cacheExisted, snapshotExisted] = await Promise.all([
+			const [dirs, cacheExisted, snapshotExisted, isSqlite] = await Promise.all([
 				locate(),
 				exists(cachePath),
 				exists(snapshotDir),
+				detectSqliteSession(ctx, sessionId, index),
 			])
-			let isSqlite = false
-			if (dirs.length === 0) {
-				let snap = index?.home === dshHome() ? index.snapshotById?.get?.(sessionId) : undefined
-				if (snap === undefined) {
-					try { snap = await ctx.get('sessionPersistence')?.stat?.(sessionId) } catch { snap = undefined }
-				}
-				if (isSqliteSnapshot(snap)) {
-					if (!hasSqliteHandle) return { sessionId, error: sqliteSessionError(sessionId) }
-					isSqlite = true
-				}
+			if (isSqlite) {
+				if (!hasSqliteHandle) return { sessionId, error: sqliteSessionError(sessionId) }
+				await assertSqliteIdle(backend.sqlite, sessionId)
 			}
 			return {
-				sessionId, dirs, isSqlite, cachePath, snapshotDir, cacheExisted, snapshotExisted,
+				sessionId,
+				depth: depths?.get?.(sessionId) ?? 0,
+				dirs,
+				isSqlite,
+				cachePath,
+				snapshotDir,
+				cacheExisted,
+				snapshotExisted,
 				wasLive: isLive(ctx, sessionId),
 				alreadyGone: !isSqlite && dirs.length === 0 && !cacheExisted && !snapshotExisted,
 			}
@@ -2318,11 +2437,18 @@ async function destroyBatch(ctx, ids) {
 	for (const p of prepared) if (p.error !== undefined) out.set(p.sessionId, { error: p.error })
 	if (valid.length === 0) return out
 
-	// Phase 2: evict all live sessions concurrently (flush first, then detachEntered).
-	const evictions = await mapLimited(valid, IO_CONCURRENCY, (p) => evictFromLiveStore(ctx, p.sessionId))
-	for (let i = 0; i < valid.length; i++) valid[i].eviction = evictions[i]
+	// Sort strictly deepest-first (`depth` DESC) so children are always evicted
+	// and deleted before their ancestors (never relies on reversing a BFS queue).
+	const depthOrdered = valid.slice().sort((a, b) => b.depth - a.depth)
 
-	// Phase 2b: delete all SQLite sessions together in ONE atomic fork-safe transaction!
+	// Phase 2: evict all live sessions deepest-first (flush first, then detachEntered).
+	for (const p of depthOrdered) {
+		const sessionId = p.sessionId
+		p.eviction = await evictFromLiveStore(ctx, sessionId)
+	}
+
+	// Phase 3: delete ALL valid SQLite sessions (parent + idle children) together
+	// in ONE atomic Pre-stage 2PC fork-safe transaction.
 	const sqliteIds = valid.filter((p) => p.isSqlite).map((p) => p.sessionId)
 	let sqliteOut = new Map()
 	if (sqliteIds.length > 0) {
@@ -2333,51 +2459,69 @@ async function destroyBatch(ctx, ids) {
 		}
 	}
 
-	// Phase 3: remove dirs/snapshots, clear projection caches via single FIFO
-	// batch barrier (or shared reap window), and release registry references.
-	const batchProjPromise = hasBatchProjBarrier
-		? projTable.deleteMany(valid.filter((p) => sqliteOut.get(p.sessionId)?.error === undefined).map((p) => p.sessionId)).catch(() => 0)
-		: Promise.resolve(0)
-
-	const removed = await mapLimited(valid, IO_CONCURRENCY, async (p) => {
+	// Phase 4: remove JSONL dirs/snapshots deepest-first (skipping any SQLite target
+	// whose transaction failed/rolled back so legacy dirs are never deleted on rollback),
+	// clear projection caches via FIFO barrier (or ONE shared reap window), and release
+	// registry references including `registry.headers.delete`.
+	const removable = depthOrdered.filter((p) => sqliteOut.get(p.sessionId)?.error === undefined)
+	for (const p of depthOrdered) {
 		const sq = sqliteOut.get(p.sessionId)
-		if (sq?.error !== undefined) return { ...p, error: sq.error }
+		if (sq?.error !== undefined) out.set(p.sessionId, { error: sq.error })
+	}
+
+	const batchProjPromise = hasBatchProjBarrier && removable.length > 1
+		? projTable.deleteMany(removable.map((p) => p.sessionId)).catch(() => 0)
+		: (hasProjBarrier && removable.length === 1
+			? projTable.delete(removable[0].sessionId).catch(() => false)
+			: Promise.resolve(0))
+
+	const removed = []
+	for (const p of removable) {
+		const sq = sqliteOut.get(p.sessionId)
 		try {
 			const [dirRes, cacheRes, snapRes, regRes] = await Promise.all([
 				Promise.all(p.dirs.map((d) => removeIfPresent(d))),
-				hasBatchProjBarrier ? Promise.resolve(false) : removeIfPresent(p.cachePath),
+				(hasBatchProjBarrier || (hasProjBarrier && removable.length === 1))
+					? Promise.resolve(false)
+					: removeIfPresent(p.cachePath),
 				removeIfPresent(p.snapshotDir),
 				releaseRegistryReferences(ctx, p.sessionId),
 			])
 			let removedDirs = 0
 			for (const ok of dirRes) if (ok) removedDirs++
-			return {
+			removed.push({
 				...p,
 				removedDirs,
 				removedSqlite: (sq?.removedRows ?? 0) > 0,
-				removedCache: hasBatchProjBarrier ? p.cacheExisted : cacheRes,
+				removedCache: (hasBatchProjBarrier || (hasProjBarrier && removable.length === 1)) ? p.cacheExisted : cacheRes,
 				removedSnapshots: snapRes,
 				released: regRes,
+				warnings: Array.isArray(sq?.warnings) ? sq.warnings : [],
 				revivedDirs: 0,
 				revivedCache: false,
-			}
+			})
 		} catch (error) {
-			return { ...p, error }
+			removed.push({ ...p, error })
 		}
-	})
+	}
 
-	await batchProjPromise
+	const projDeleteResult = await batchProjPromise
+	if (removable.length === 1 && hasProjBarrier && projDeleteResult === true && removed[0] !== undefined && removed[0].error === undefined) {
+		removed[0].removedCache = true
+	}
 
-	if (hasBatchProjBarrier) {
-		// Sweep any stray on-disk cache files and verify no dir revived for evicted sessions.
+	// Phase 5: sweep stray on-disk cache files and UNCONDITIONALLY rescan
+	// `findSessionDirs` for every evicted session to catch late-flushed revivals.
+	if (hasBatchProjBarrier || (hasProjBarrier && removable.length === 1)) {
 		await mapLimited(removed, IO_CONCURRENCY, async (r) => {
 			if (r.error !== undefined) return
 			const stray = await removeIfPresent(r.cachePath)
 			if (stray) r.removedCache = true
 			if (r.eviction.evicted === true) {
-				const targets = r.dirs.length > 0 ? r.dirs : await findSessionDirs(r.sessionId)
-				const postDirs = await Promise.all(targets.map((d) => removeIfPresent(d)))
+				const rescan = await findSessionDirs(r.sessionId)
+				const postDirs = await Promise.all(rescan.map((d) => removeIfPresent(d)))
 				for (const ok of postDirs) if (ok) r.revivedDirs++
+				if (r.alreadyGone && stray) r.revivedCache = true
 			}
 		})
 	} else {
@@ -2386,9 +2530,9 @@ async function destroyBatch(ctx, ids) {
 			// ONE shared reap window for the whole batch instead of N * 300 ms!
 			await sleep(reapWindowMs())
 			await mapLimited(evictedRows, IO_CONCURRENCY, async (r) => {
-				const targets = r.dirs.length > 0 ? r.dirs : await findSessionDirs(r.sessionId)
+				const rescan = await findSessionDirs(r.sessionId)
 				const [postDirs, postCache] = await Promise.all([
-					Promise.all(targets.map((d) => removeIfPresent(d))),
+					Promise.all(rescan.map((d) => removeIfPresent(d))),
 					removeIfPresent(r.cachePath),
 				])
 				for (const ok of postDirs) if (ok) r.revivedDirs++
@@ -2400,23 +2544,32 @@ async function destroyBatch(ctx, ids) {
 		}
 	}
 
-	// Phase 4: update index, announce removals, build exact per-session results.
+	// Phase 6: prune corpus index, announce removals, notify search index flush
+	// (sync `drainFlushed()`, never awaited), and build per-session results.
+	let notifiedAny = false
 	for (const r of removed) {
 		if (r.error !== undefined) {
 			out.set(r.sessionId, { error: r.error })
 			continue
 		}
-		index?.remove?.(r.sessionId)
-		const announced = announceRemoval(ctx, r.sessionId)
-		out.set(r.sessionId, {
-			sessionId: r.sessionId,
+		const sessionId = r.sessionId
+		const eviction = r.eviction
+		index?.remove?.(sessionId)
+		const announced = announceRemoval(ctx, sessionId)
+		try {
+			if (typeof persist?.notifyFlushed === 'function') {
+				persist.notifyFlushed(sessionId)
+				notifiedAny = true
+			}
+		} catch {}
+		out.set(sessionId, {
+			sessionId,
 			removedDirs: r.alreadyGone ? 0 : r.removedDirs,
 			removedSqlite: r.removedSqlite === true,
 			removedCache: r.removedCache,
 			removedSnapshots: r.removedSnapshots,
-			evicted: r.eviction.evicted,
-			eviction: r.eviction.reason,
-			flushed: r.eviction.flushed === true,
+			evicted: eviction.evicted, eviction: eviction.reason,
+			flushed: eviction.flushed === true,
 			released: r.released,
 			announced,
 			wasLive: r.wasLive,
@@ -2424,7 +2577,11 @@ async function destroyBatch(ctx, ids) {
 			revived: r.revivedDirs > 0 || r.revivedCache,
 			revivedDirs: r.revivedDirs,
 			revivedCache: r.revivedCache,
+			...(r.warnings.length > 0 ? { warnings: r.warnings } : {}),
 		})
+	}
+	if (notifiedAny) {
+		try { persist?.drainFlushed?.() } catch {}
 	}
 	return out
 }
@@ -2540,13 +2697,19 @@ async function deleteMany(ctx, sessionIds) {
 		}
 	})
 
-	// Collect all subagent descendants for eligible parents via the warm index
-	// (zero cold log decompression, zero extra persistence.list() calls).
+	// Collect all child descendants for eligible parents via the warm index
+	// and compute per-node depths so eviction & JSONL removal run deepest-first.
 	const eligibleSet = new Set(eligibleParents)
 	const descendantSet = new Set()
+	const depths = new Map()
 	for (const parentId of eligibleParents) {
-		for (const cid of await findSubagentDescendants(ctx, parentId)) {
+		depths.set(parentId, 0)
+		const kids = await findSubagentDescendants(ctx, parentId)
+		const treeDepths = await computeDescendantDepths(ctx, parentId, kids)
+		for (const cid of kids) {
 			if (!eligibleSet.has(cid)) descendantSet.add(cid)
+			const d = treeDepths.get(cid) ?? 1
+			if (!depths.has(cid) || d > depths.get(cid)) depths.set(cid, d)
 		}
 	}
 
@@ -2565,7 +2728,7 @@ async function deleteMany(ctx, sessionIds) {
 	}
 
 	const allTargets = [...eligibleParents, ...idleDescendants]
-	const destroyed = await destroyBatch(ctx, allTargets)
+	const destroyed = await destroyBatch(ctx, allTargets, { depths })
 
 	const seenInOutput = new Set()
 	const results = sessionIds.map((sessionId) => {
@@ -2603,35 +2766,8 @@ async function deleteMany(ctx, sessionIds) {
 }
 
 /**
- * Recursively sum the byte size of every file inside a directory.
- *
- * @param dirPath - absolute directory path.
- * @returns total bytes, or 0 when absent/unreadable.
- */
-async function dirSizeBytes(dirPath) {
-	let entries
-	try {
-		entries = await readdir(dirPath, { withFileTypes: true })
-	} catch {
-		return 0
-	}
-	let total = 0
-	for (const entry of entries) {
-		const full = join(dirPath, entry.name)
-		if (entry.isDirectory()) {
-			total += await dirSizeBytes(full)
-		} else {
-			try {
-				const st = await stat(full)
-				if (Number.isFinite(st?.size)) total += st.size
-			} catch {}
-		}
-	}
-	return total
-}
-
-/**
- * Measure every rewind snapshot directory under `<DSH_HOME>/rewind-snapshots`.
+ * Measure every rewind snapshot directory under `<DSH_HOME>/rewind-snapshots`
+ * using `pathSizeBytes` (no symlink following, bounded recursion depth).
  *
  * @returns `{ bytesBySession: Map<string, number>, totalBytes: number }`.
  */
@@ -2647,7 +2783,7 @@ async function scanRewindSnapshots() {
 	const dirs = entries.filter((e) => e.isDirectory() && isSessionId(e.name))
 	let totalBytes = 0
 	await mapLimited(dirs, IO_CONCURRENCY, async (entry) => {
-		const size = await dirSizeBytes(join(root, entry.name))
+		const size = await pathSizeBytes(join(root, entry.name))
 		bytesBySession.set(entry.name, size)
 		totalBytes += size
 	})
@@ -2859,19 +2995,40 @@ function renderContentBlocks(content, mode) {
 	return parts.join('\n\n')
 }
 
+/** Escape HTML special characters inside `<summary>` labels. */
+function escapeHtml(raw) {
+	return String(raw ?? '')
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+}
+
+/** Wrap text in a Markdown fenced code block longer than any backtick run inside `text`. */
+function fenced(text) {
+	const matches = String(text ?? '').match(/`+/g)
+	let maxLen = 2
+	if (matches !== null) {
+		for (const m of matches) if (m.length > maxLen) maxLen = m.length
+	}
+	const fence = '`'.repeat(Math.max(3, maxLen + 1))
+	return `${fence}\n${text}\n${fence}`
+}
+
 /**
  * Convert a session header + event stream into a clean, readable Markdown note.
  *
- * Works identically on both JSONL and SQLite sessions because both expose the
- * same logical event stream through `sessionPersistence.open(id, 'read')`.
+ * Works identically on both JSONL and SQLite sessions.
  *
  * @param header - session header.
  * @param events - ordered session events.
  * @param options.mode - `'qa'` (clean Q&A only) or `'full'`.
  * @param options.title - optional preferred display title from Client.
+ * @param options.frontmatter - whether to prepend YAML frontmatter.
+ * @param options.maxToolResultChars - truncation limit for `tool/result` blocks.
  * @returns `{ title, filename, markdown, messageCount }`.
  */
-function formatSessionMarkdown(header, events, { mode = 'qa', title } = {}) {
+function formatSessionMarkdown(header, events, { mode = 'qa', title, frontmatter = false, maxToolResultChars = 4000 } = {}) {
 	let resolvedTitle = typeof title === 'string' && title.trim() !== '' ? title.trim() : ''
 	for (const ev of events) {
 		if (ev?.type === 'session/title') {
@@ -2881,7 +3038,21 @@ function formatSessionMarkdown(header, events, { mode = 'qa', title } = {}) {
 	}
 	if (resolvedTitle === '') resolvedTitle = header?.id ?? '未命名会话'
 
-	const lines = [
+	const lines = []
+	if (frontmatter === true) {
+		lines.push(
+			'---',
+			`id: ${JSON.stringify(String(header?.id ?? ''))}`,
+			`title: ${JSON.stringify(resolvedTitle)}`,
+			...(typeof header?.cwd === 'string' && header.cwd !== '' ? [`cwd: ${JSON.stringify(header.cwd)}`] : []),
+			...(Number.isFinite(header?.createdAt) ? [`created: ${JSON.stringify(new Date(header.createdAt).toISOString())}`] : []),
+			`source: ${JSON.stringify('deepseek-harness')}`,
+			`mode: ${JSON.stringify(mode)}`,
+			'---',
+			'',
+		)
+	}
+	lines.push(
 		`# ${resolvedTitle}`,
 		'',
 		`- 会话 ID：\`${header?.id ?? ''}\``,
@@ -2891,11 +3062,13 @@ function formatSessionMarkdown(header, events, { mode = 'qa', title } = {}) {
 		'',
 		'---',
 		'',
-	]
+	)
 
 	let messageCount = 0
 	for (const ev of events) {
 		if (ev === null || typeof ev !== 'object') continue
+		// DSH v4 surface replacement filter (compatible with 0.2.x/0.3.x logs lacking `surfaceOp`).
+		if (ev.surfaceOp !== undefined && ev.surfaceOp !== 'append') continue
 		const ts = formatExportTime(ev.time)
 		const tsSuffix = ts !== '' ? ` · ${ts}` : ''
 		if (ev.type === 'user/message') {
@@ -2916,9 +3089,10 @@ function formatSessionMarkdown(header, events, { mode = 'qa', title } = {}) {
 			const content = ev.data?.message?.content ?? ev.data?.content
 			const text = renderContentBlocks(content, mode)
 			if (text === '') continue
-			const clipped = text.length > 600 ? `${text.slice(0, 600)}\n…（已截断）` : text
-			const toolName = ev.data?.message?.source?.name ?? ev.data?.name ?? '工具结果'
-			lines.push(`<details>\n<summary>${toolName}</summary>\n\n\`\`\`\n${clipped}\n\`\`\`\n\n</details>`, '')
+			const limit = Number.isFinite(maxToolResultChars) && maxToolResultChars > 0 ? maxToolResultChars : 4000
+			const clipped = text.length > limit ? `${text.slice(0, limit)}\n…（已截断）` : text
+			const toolName = escapeHtml(ev.data?.message?.source?.name ?? ev.data?.name ?? '工具结果')
+			lines.push(`<details>\n<summary>${toolName}</summary>\n\n${fenced(clipped)}\n\n</details>`, '')
 		}
 	}
 
@@ -2934,20 +3108,118 @@ function formatSessionMarkdown(header, events, { mode = 'qa', title } = {}) {
 	}
 }
 
+/** CRC32 fallback table for Node versions older than 22.2 (where `zlib.crc32` is absent). */
+let fallbackCrc32Table = null
+function fallbackCrc32(buf) {
+	if (fallbackCrc32Table === null) {
+		fallbackCrc32Table = new Uint32Array(256)
+		for (let i = 0; i < 256; i++) {
+			let c = i
+			for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+			fallbackCrc32Table[i] = c >>> 0
+		}
+	}
+	let crc = 0xffffffff
+	for (let i = 0; i < buf.length; i++) crc = fallbackCrc32Table[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)
+	return (crc ^ 0xffffffff) >>> 0
+}
+
+function zipCrc32(buf) {
+	return typeof zlib.crc32 === 'function' ? (zlib.crc32(buf) >>> 0) : fallbackCrc32(buf)
+}
+
+/**
+ * Pack UTF-8 text files into a standard PKZIP archive using DEFLATE (method 8)
+ * with UTF-8 filename flag (bit 11 = 0x0800).
+ *
+ * @param entries - `{ filename: string, content: string }[]`.
+ * @returns `Uint8Array` containing the valid `.zip` file bytes.
+ */
+function buildZipBuffer(entries) {
+	const now = new Date()
+	const dosTime = ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f)
+	const dosDate = ((Math.max(1980, now.getFullYear()) - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()
+
+	const localParts = []
+	const centralParts = []
+	let offset = 0
+
+	for (const entry of entries) {
+		const nameBytes = Buffer.from(String(entry.filename ?? 'session.md'), 'utf8')
+		const rawBytes = Buffer.from(String(entry.content ?? ''), 'utf8')
+		const crc = zipCrc32(rawBytes)
+		const compressed = zlib.deflateRawSync(rawBytes)
+
+		const local = Buffer.allocUnsafe(30 + nameBytes.length)
+		local.writeUInt32LE(0x04034b50, 0)
+		local.writeUInt16LE(20, 4)
+		local.writeUInt16LE(0x0800, 6)
+		local.writeUInt16LE(8, 8) // DEFLATE
+		local.writeUInt16LE(dosTime, 10)
+		local.writeUInt16LE(dosDate, 12)
+		local.writeUInt32LE(crc, 14)
+		local.writeUInt32LE(compressed.length, 18)
+		local.writeUInt32LE(rawBytes.length, 22)
+		local.writeUInt16LE(nameBytes.length, 26)
+		local.writeUInt16LE(0, 28)
+		nameBytes.copy(local, 30)
+		localParts.push(local, compressed)
+
+		const central = Buffer.allocUnsafe(46 + nameBytes.length)
+		central.writeUInt32LE(0x02014b50, 0)
+		central.writeUInt16LE(20, 4)
+		central.writeUInt16LE(20, 6)
+		central.writeUInt16LE(0x0800, 8)
+		central.writeUInt16LE(8, 10)
+		central.writeUInt16LE(dosTime, 12)
+		central.writeUInt16LE(dosDate, 14)
+		central.writeUInt32LE(crc, 16)
+		central.writeUInt32LE(compressed.length, 20)
+		central.writeUInt32LE(rawBytes.length, 24)
+		central.writeUInt16LE(nameBytes.length, 28)
+		central.writeUInt16LE(0, 30)
+		central.writeUInt16LE(0, 32)
+		central.writeUInt16LE(0, 34)
+		central.writeUInt16LE(0, 36)
+		central.writeUInt32LE(0, 38)
+		central.writeUInt32LE(offset, 42)
+		nameBytes.copy(central, 46)
+		centralParts.push(central)
+
+		offset += local.length + compressed.length
+	}
+
+	let centralSize = 0
+	for (const c of centralParts) centralSize += c.length
+
+	const eocd = Buffer.allocUnsafe(22)
+	eocd.writeUInt32LE(0x06054b50, 0)
+	eocd.writeUInt16LE(0, 4)
+	eocd.writeUInt16LE(0, 6)
+	eocd.writeUInt16LE(entries.length, 8)
+	eocd.writeUInt16LE(entries.length, 10)
+	eocd.writeUInt32LE(centralSize, 12)
+	eocd.writeUInt32LE(offset, 16)
+	eocd.writeUInt16LE(0, 20)
+
+	return new Uint8Array(Buffer.concat([...localParts, ...centralParts, eocd]))
+}
+
 /**
  * Export one or more sessions as clean Markdown notes (JSONL & SQLite unified).
+ * For live sessions, prefers `live.snapshotEvents()` (zero disk I/O), falling
+ * back to `sessions.flush(live)` + `persist.open(id, 'read')`.
  *
  * @param ctx - the plugin context.
  * @param sessionIds - session ids to export.
  * @param options.mode - `'qa'` or `'full'`.
  * @param options.titles - optional map of `sessionId -> displayTitle`.
+ * @param options.frontmatter - whether to prepend YAML frontmatter.
  * @returns `{ files, total, failed, errors }`.
  */
-async function exportSessions(ctx, sessionIds, { mode = 'qa', titles = {} } = {}) {
+async function exportSessions(ctx, sessionIds, { mode = 'qa', titles = {}, frontmatter = false } = {}) {
 	const persist = ctx.get('sessionPersistence')
-	if (typeof persist?.open !== 'function') {
-		throw badRequest('当前宿主不支持读取会话内容以导出。')
-	}
+	const sessionsStore = ctx.get('sessions')
 	const uniqueIds = [...new Set(sessionIds)]
 	const usedNames = new Set()
 	const files = []
@@ -2956,12 +3228,30 @@ async function exportSessions(ctx, sessionIds, { mode = 'qa', titles = {} } = {}
 	const outcomes = await mapLimited(uniqueIds, 6, async (sessionId) => {
 		let handle
 		try {
+			const live = sessionsStore?.get?.(sessionId)
+			if (live !== undefined && typeof live.snapshotEvents === 'function') {
+				const raw = live.snapshotEvents()
+				const events = Array.isArray(raw) ? raw : []
+				const formatted = formatSessionMarkdown(live.header ?? { id: sessionId }, events, {
+					mode,
+					title: titles[sessionId],
+					frontmatter,
+				})
+				return { ok: true, sessionId, ...formatted }
+			}
+			if (typeof persist?.open !== 'function') {
+				throw badRequest('当前宿主不支持读取会话内容以导出。')
+			}
+			if (live !== undefined && typeof sessionsStore?.flush === 'function') {
+				try { await sessionsStore.flush(live) } catch {}
+			}
 			handle = await persist.open(sessionId, 'read')
 			const readRes = await handle.read(0)
 			const events = Array.isArray(readRes?.events) ? readRes.events : []
 			const formatted = formatSessionMarkdown(handle.header ?? { id: sessionId }, events, {
 				mode,
 				title: titles[sessionId],
+				frontmatter,
 			})
 			return { ok: true, sessionId, ...formatted }
 		} catch (error) {

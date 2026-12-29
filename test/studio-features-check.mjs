@@ -168,8 +168,8 @@ insEv.run(4, 0, 'user/message', 4000, 'b'.repeat(600))
 db.prepare(`INSERT INTO llm_calls VALUES (1, 1, 100)`).run()
 db.prepare(`INSERT INTO llm_calls VALUES (3, 0, 200)`).run()
 
-const COLD_ARCHIVE_NAME = 'seg-3.zst'
-await writeFile(join(COLD_DIR, COLD_ARCHIVE_NAME), Buffer.alloc(1024, 0x42))
+const COLD_ARCHIVE_NAME = '00000000-0000-4000-8000-000000000003'
+await writeFile(join(COLD_DIR, `${COLD_ARCHIVE_NAME}.jsonl.zst`), Buffer.alloc(1024, 0x42))
 db.prepare(`INSERT INTO cold_segments VALUES (3, ?, 'deadbeef', 1024)`).run(COLD_ARCHIVE_NAME)
 
 for (const id of [SQ_ROOT, SQ_FORK, SQ_SOLO, SQ_ORPHAN]) {
@@ -438,10 +438,10 @@ check('SQLite delete reclaims unreferenced segment 3, events, derived llm_calls 
 	&& db.prepare(`SELECT COUNT(*) AS c FROM events WHERE segment_id = 3`).get().c === 0
 	&& db.prepare(`SELECT COUNT(*) AS c FROM llm_calls WHERE segment_id = 3`).get().c === 0
 	&& db.prepare(`SELECT COUNT(*) AS c FROM cold_segments WHERE segment_id = 3`).get().c === 0
-	&& !existsSync(join(COLD_DIR, COLD_ARCHIVE_NAME))
+	&& !existsSync(join(COLD_DIR, `${COLD_ARCHIVE_NAME}.jsonl.zst`))
 	&& !existsSync(markerPath(SQ_SOLO))
 	&& triggerCount() === 2,
-	JSON.stringify({ body, coldExists: existsSync(join(COLD_DIR, COLD_ARCHIVE_NAME)), triggers: triggerCount() }))
+	JSON.stringify({ body, coldExists: existsSync(join(COLD_DIR, `${COLD_ARCHIVE_NAME}.jsonl.zst`)), triggers: triggerCount() }))
 
 // 7c. Delete SQ_FORK (last reference to segment 1!) -> BOTH segment 2 AND segment 1 reclaimed!
 res = await postDelete(SQ_FORK)

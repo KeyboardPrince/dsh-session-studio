@@ -269,6 +269,21 @@ let fetchCalls = []
 globalThis.fetch = async (url, init) => {
 	const reqBody = JSON.parse(init.body)
 	fetchCalls.push({ url, reqBody })
+	if (String(url).includes('export-zip')) {
+		const fakeZip = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 20, 0, 0x00, 0x08, 8, 0])
+		const hdrs = new Map([
+			['content-type', 'application/zip'],
+			['content-disposition', 'attachment; filename="deepseek-sessions-20261229-1200.zip"'],
+			['x-dsh-export-failed', ''],
+			['x-dsh-export-failed-count', '0'],
+		])
+		return {
+			ok: true,
+			status: 200,
+			headers: { get: (name) => hdrs.get(String(name).toLowerCase()) ?? null },
+			arrayBuffer: async () => fakeZip.buffer.slice(fakeZip.byteOffset, fakeZip.byteOffset + fakeZip.byteLength),
+		}
+	}
 	if (reqBody.action === 'list') {
 		return {
 			status: 200,

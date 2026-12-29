@@ -52,8 +52,19 @@ const source = await readFile(join(here, '..', 'index.js'), 'utf8')
 function extractFunction(code, name) {
 	const start = code.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm'))
 	if (start === -1) throw new Error(`cannot find function ${name} in index.js`)
+	const openParen = code.indexOf('(', start)
+	let parenDepth = 0
+	let bodyStart = -1
+	for (let i = openParen; i < code.length; i++) {
+		if (code[i] === '(') parenDepth++
+		else if (code[i] === ')' && --parenDepth === 0) {
+			bodyStart = code.indexOf('{', i + 1)
+			break
+		}
+	}
+	if (bodyStart === -1) throw new Error(`cannot find body for ${name}`)
 	let depth = 0
-	for (let i = code.indexOf('{', start); i < code.length; i++) {
+	for (let i = bodyStart; i < code.length; i++) {
 		if (code[i] === '{') depth++
 		else if (code[i] === '}' && --depth === 0) return code.slice(start, i + 1)
 	}
@@ -189,11 +200,13 @@ async function writeFileFake(p, data) {
 let onDelay = null
 const setTimeoutFake = (fn) => { const revive = onDelay; onDelay = null; if (revive !== null) revive(); fn(); return 0 }
 
-const names = ['dshHome', 'encodeSegment', 'isSessionId', 'sessionRoot', 'projectionCachePath', 'rewindSnapshotDir',
+const names = ['isChildOrigin', 'isSqliteSnapshot', 'sqliteBackend', 'mapLimited', 'projectionCacheTable',
+	'dshHome', 'encodeSegment', 'isSessionId', 'sessionRoot', 'projectionCachePath', 'rewindSnapshotDir',
 	'stateDir', 'reapWindowMs', 'sleep', 'findSessionDirs', 'exists', 'removeIfPresent',
+	'detectSqliteSession', 'assertSqliteIdle', 'computeDescendantDepths',
 	'statePath', 'emptyState', 'readState', 'writeState', 'sessionActivity', 'isLive',
 	'sessionHeader', 'refuseSubagent', 'evictFromLiveStore', 'releaseRegistryReferences',
-	'announceRemoval', 'findSubagentDescendants', 'destroySession', 'purgeSession']
+	'announceRemoval', 'findSubagentDescendants', 'destroyBatch', 'destroySession', 'purgeSession']
 const body = names.map((n) => extractFunction(source, n)).join('\n\n')
 
 // The extracted functions read one module-level constant that lives outside any
@@ -203,7 +216,7 @@ const literal = (name) => {
 	if (match === null) throw new Error(`cannot find const ${name} in index.js`)
 	return match[1]
 }
-const CONSTANTS = `const STATE_DIR_NAME = ${JSON.stringify(literal('STATE_DIR_NAME'))}\n`
+const CONSTANTS = `const STATE_DIR_NAME = ${JSON.stringify(literal('STATE_DIR_NAME'))}\nconst IO_CONCURRENCY = 16\n`
 
 // eslint-disable-next-line no-new-func
 const { purgeSession } = new Function(

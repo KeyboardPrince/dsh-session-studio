@@ -134,7 +134,8 @@ check('the shipped relay is the only removal path the client has',
 // The row can come back from the Host's live memory even after the files go.
 // This is why the archive membership is what actually settles the UI.
 check('the Host catalog unions live memory over the disk listing',
-	/for \(const session of this\._ctx\.sessions\.list\(\)\)/.test(sessionQuery)
+	(/for \(const session of this\._ctx\.sessions\.list\(\)\)/.test(sessionQuery)
+		|| /const live = ids === void 0 \? this\._ctx\.sessions\.list\(\) :/.test(sessionQuery))
 	&& /live: true/.test(sessionQuery))
 check('a session leaves the SessionStore only via the enter() disposer',
 	/detachEntered\(entry\)\s*\{[\s\S]{0,300}?this\.store\.delete\(entry\.id\)/.test(sessionStore))
@@ -183,6 +184,39 @@ check('shipped settings shell hosts settings.section and settings.section.icon',
 check('client registers Session Management into settings.section with matching icon',
 	/ctx\.slots\.inject\('settings\.section'/.test(client)
 	&& /ctx\.slots\.inject\('settings\.section\.icon'/.test(client))
+
+// ---------------------------------------------------------------------------
+// 9. DSH 0.4.x contracts (SQLite cold archive/compaction/2PC, search flush, v3 workspace, surfaceOp)
+// ---------------------------------------------------------------------------
+
+const sqlitePersist = tryReadPackage('dsh-session-persistence-sqlite', 'lib/index.js')
+const searchSqlite = tryReadPackage('dsh-session-search-sqlite', 'lib/index.js')
+const dshSession = tryReadPackage('dsh-session', 'lib/index.js')
+
+if (sqlitePersist !== undefined) {
+	check('0.4.x sqlite persistence stores cold archives with .jsonl.zst suffix',
+		/\.jsonl\.zst/.test(sqlitePersist))
+	check('0.4.x sqlite persistence exposes compactStorage and afterCompaction',
+		/compactStorage\(/.test(sqlitePersist) && /afterCompaction\(/.test(sqlitePersist))
+	check('0.4.x sqlite selected() falls back to sqlite.stat when marker is absent',
+		/async selected\([\s\S]{0,400}?this\.sqlite\.stat\(/.test(sqlitePersist))
+	check('0.4.x sqlite list() guards orphan .json markers with SESSION_STORAGE_MISSING',
+		/name\.endsWith\(["'`]\.json["'`]\)/.test(sqlitePersist) && /SESSION_STORAGE_MISSING/.test(sqlitePersist))
+	check('0.4.x sqlite tracks creating/handles Sets and warming Map',
+		/creating =[\s\S]{0,40}?new Set\(\)/.test(sqlitePersist)
+		&& /handles =[\s\S]{0,40}?new Set\(\)/.test(sqlitePersist)
+		&& /warming =[\s\S]{0,40}?new Map\(\)/.test(sqlitePersist))
+}
+if (searchSqlite !== undefined) {
+	check('0.4.x session-search-sqlite subscribes to session-persistence/flush',
+		/session-persistence\/flush/.test(searchSqlite))
+}
+check('0.4.x workspace exposes Storage v3 mainDirectory, collectDeletionSet, and headers cache',
+	/mainDirectory\(/.test(workspace) && /collectDeletionSet/.test(workspace) && /this\.headers\.delete\(/.test(workspace))
+if (dshSession !== undefined) {
+	check('0.4.x session defines surfaceOp append semantics',
+		/surfaceOp/.test(dshSession) && /["'`]append["'`]/.test(dshSession))
+}
 
 const failed = results.filter((r) => !r.ok)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)

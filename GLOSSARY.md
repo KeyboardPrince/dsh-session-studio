@@ -80,22 +80,23 @@ dsh-rewind-plugin（对话回退插件）在「回退对话和文件」时留下
 3. ❌「必须重启才能让行消失」——错。驱逐就能让它消失。
 4. ❌「先归档就能让行消失」——错，而且这是本插件上一版引入的真实回归。归档视图照样渲染归档的行。
 
-## 子代理会话（Subagent session）
+## 子代理会话与侧边对话（Subagent & Side session）
 
-`header.origin === 'subagent'` 的会话。侧边栏对它们**永不渲染**（`sessionVisible` 第一行），所以
-本插件的菜单行不可能出现在它们上面——但路由是直接可达的。
+`header.origin === 'subagent'` 或 `header.origin === 'side'` 的会话（不含 `origin === 'rewind'` 与普通 fork）。侧边栏对它们**永不渲染**（`sessionVisible` 第一行），所以本插件的菜单行不可能出现在它们上面——但路由是直接可达的。
 
-better-sidebar 的每个**侧边对话（Side Chat）线程**都是这类：`origin: 'subagent'` + `parentSession`
-+ 标题前缀 `Side: `（`dsh-better-sidebar/src/sidechat-routes.ts:309-313`）。删掉它会让那个侧边
-标签页变成**永远打不开的孤儿**，因此宿主端硬拒绝（`409 subagent-session`）。
+- **原生侧边对话**：DSH `0.4.x` 中 `dsh-cordis-host-runner` 创建 `origin: 'side'` + `parentSession` 的子会话；
+- **better-sidebar 侧边对话**：以 `origin: 'subagent'` + `parentSession` + 标题前缀 `Side: ` 创建子会话。
+
+当它们仍存在存活的父祖先时，直接删除会让侧边对话标签页或父会话残留一个打不开的孤儿，因此宿主端硬拒绝（`409 subagent-session`）；当父祖先已不在持久化层里时，则视为孤儿子会话，允许直接删除或通过孤儿清扫回收。
 
 「活着的会话」与「运行中的会话」不是一回事：一个会话可以空闲但仍挂在 store 里（`ctx.sessions`）
 而没有 agent 在跑（`ctx.agents`），两个集合并不相同。判断残留必须以 `ctx.sessions` 为准。
 
-## 孤儿子会话（Orphaned subagent session）
+## 孤儿子会话（Orphaned subagent / side session）
 
-`parentSession` 指向的父会话**已经不在持久化层里**的子代理会话。它与「子代理会话」不是一回事：
-每个子代理都 `origin === 'subagent'`，但只有父已经不在了的才是孤儿。
+`origin` 为 `'subagent'` 或 `'side'` 且 `parentSession` 指向的父会话**已经不在持久化层里**的子会话。它与普通的子代理/侧边对话不是一回事：只有根祖先已经不在了的才是孤儿。
+
+**运行中的子会话**在删除父会话时会被跳过而暂时成为孤儿（避免写盘撕裂），在其停止后可由孤儿清扫回收。
 
 这个区分是必须的，因为**级联清理看不见孤儿**：`listDescendants` 由父日志的 `subagentCatalog`
 投影驱动，父一旦不在就没有投影可读。只读探针在真实 home 里数出 12 个子代理会话中有 11 个已经是
